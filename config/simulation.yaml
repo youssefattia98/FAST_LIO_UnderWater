@@ -44,10 +44,6 @@
       enable: true
       topic: /auv/imu/magnetic_field
       timeout: 0.25
-      translation: [0.0, 0.0, 0.0] # m
-      rotation: [0.0, 0.0, 0.0] # RPY degrees
-      hard_iron_offset: [0.0, 0.0, 0.0]
-      soft_iron_matrix: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
       covariance: 9.007064993376731e-13
     mapping:
       max_iteration: 16

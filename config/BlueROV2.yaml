@@ -4,7 +4,7 @@
       topic: /sonar_point_cloud
       frequency: 4.0
       translation: [0.09382, -0.02148, 0.11593] # m
-      rotation: [0.0, 6.0, 0.0] # RPY degrees
+      rotation: [0.0, 10.0, 0.0] # RPY degrees
       max_range: 15.0
       min_range: 0.2
       xy_covariance: 0.2231011450761961
@@ -51,11 +51,8 @@
       enable: true
       topic: /auv/imu/magnetic_field
       frequency: 150.0
-      translation: [0.0, 0.0, 0.0] # m
-      rotation: [0.0, 0.0, 0.0] # RPY degrees
-      hard_iron_offset: [119.84, -49.82, 6.39]
-      soft_iron: [-1.022, -1.022, -1.0]
-      covariance: 3200.0
+      # ArduPilot owns compass rotation and hard/soft-iron calibration.
+      covariance: 3.2e-11 # T^2 (formerly 3200 milligauss^2)
     mapping:
       max_iteration: 4
       filter_size_surf: 0.3

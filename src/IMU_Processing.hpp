@@ -106,6 +106,17 @@ class ImuProcess
       double scan_begin_time,
       double scan_end_time,
       const state_ikfom &scan_end_state);
+  struct DeskewPose
+  {
+    M3D rotation = M3D::Identity();
+    V3D velocity = V3D::Zero();
+    V3D position = V3D::Zero();
+  };
+  bool DeskewPoseAt(double offset_time, DeskewPose &pose) const;
+  bool CompensateAcousticPoint(
+      PointType &point, const state_ikfom &scan_end_state,
+      M3D &measurement_rotation) const;
+  static void ClearAcousticTimingMarkers(PointCloudXYZI &scan);
   void InitializeScanMeasurementCovariances(const PointCloudXYZI &sorted_scan);
 
   PointCloudXYZI::Ptr cur_pcl_un_;

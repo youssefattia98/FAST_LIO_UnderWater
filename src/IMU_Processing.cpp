@@ -407,6 +407,150 @@ bool ImuProcess::ReconstructContinuousDeskewPoses(
   return true;
 }
 
+bool ImuProcess::DeskewPoseAt(double offset_time, DeskewPose &pose) const
+{
+  if (IMUpose.empty() || !std::isfinite(offset_time))
+  {
+    return false;
+  }
+
+  constexpr double time_epsilon = 1e-9;
+  const double bounded_time = std::clamp(
+      offset_time, IMUpose.front().offset_time, IMUpose.back().offset_time);
+  if (bounded_time <= IMUpose.front().offset_time + time_epsilon)
+  {
+    const auto &sample = IMUpose.front();
+    pose.rotation << MAT_FROM_ARRAY(sample.rot);
+    pose.velocity << VEC_FROM_ARRAY(sample.vel);
+    pose.position << VEC_FROM_ARRAY(sample.pos);
+    return true;
+  }
+
+  const auto tail = std::lower_bound(
+      std::next(IMUpose.begin()), IMUpose.end(), bounded_time,
+      [](const Pose6D &sample, double time) {
+        return sample.offset_time < time;
+      });
+  if (tail == IMUpose.end())
+  {
+    const auto &sample = IMUpose.back();
+    pose.rotation << MAT_FROM_ARRAY(sample.rot);
+    pose.velocity << VEC_FROM_ARRAY(sample.vel);
+    pose.position << VEC_FROM_ARRAY(sample.pos);
+    return true;
+  }
+
+  const auto head = std::prev(tail);
+  M3D head_rotation;
+  V3D head_velocity;
+  V3D head_position;
+  V3D interval_acceleration;
+  V3D interval_gyro;
+  head_rotation << MAT_FROM_ARRAY(head->rot);
+  head_velocity << VEC_FROM_ARRAY(head->vel);
+  head_position << VEC_FROM_ARRAY(head->pos);
+  interval_acceleration << VEC_FROM_ARRAY(tail->acc);
+  interval_gyro << VEC_FROM_ARRAY(tail->gyr);
+  const double dt = bounded_time - head->offset_time;
+  pose.rotation = head_rotation * Exp(interval_gyro, dt);
+  pose.velocity = head_velocity + interval_acceleration * dt;
+  pose.position = head_position + head_velocity * dt +
+                  0.5 * interval_acceleration * dt * dt;
+  return true;
+}
+
+bool ImuProcess::CompensateAcousticPoint(
+    PointType &point, const state_ikfom &scan_end_state,
+    M3D &measurement_rotation) const
+{
+  // Preprocess stores the normalized transmission time in normal_x and marks
+  // dual-epoch acoustic points in normal_y. Curvature remains reception time.
+  if (point.normal_y < 0.5F)
+  {
+    return false;
+  }
+  const double transmit_offset = point.normal_x / 1000.0;
+  const double receive_offset = point.curvature / 1000.0;
+  if (!std::isfinite(transmit_offset) || !std::isfinite(receive_offset) ||
+      receive_offset < transmit_offset)
+  {
+    return false;
+  }
+
+  DeskewPose transmit_pose;
+  DeskewPose receive_pose;
+  if (!DeskewPoseAt(transmit_offset, transmit_pose) ||
+      !DeskewPoseAt(receive_offset, receive_pose))
+  {
+    return false;
+  }
+
+  const V3D measured_point(point.x, point.y, point.z);
+  const double reported_range = measured_point.norm();
+  if (!std::isfinite(reported_range) || reported_range <= 1e-9)
+  {
+    return false;
+  }
+
+  const M3D sensor_to_imu =
+      scan_end_state.offset_R_L_I.toRotationMatrix();
+  const V3D sensor_in_imu = scan_end_state.offset_T_L_I;
+  const V3D sensor_at_transmit =
+      transmit_pose.position + transmit_pose.rotation * sensor_in_imu;
+  const V3D sensor_at_receive =
+      receive_pose.position + receive_pose.rotation * sensor_in_imu;
+  const V3D ray_world =
+      transmit_pose.rotation * sensor_to_imu *
+      (measured_point / reported_range);
+
+  // The reported range is half of the total acoustic path. The target is on
+  // the transmitted ray, while the return terminates at the receiver's later
+  // position: lambda + ||s_tx + lambda*w - s_rx|| = 2*range.
+  const double total_path = 2.0 * reported_range;
+  const V3D baseline = sensor_at_transmit - sensor_at_receive;
+  const double denominator =
+      2.0 * (total_path + baseline.dot(ray_world));
+  const double numerator =
+      total_path * total_path - baseline.squaredNorm();
+  if (!std::isfinite(denominator) || !std::isfinite(numerator) ||
+      denominator <= 1e-9)
+  {
+    return false;
+  }
+  const double outgoing_range = numerator / denominator;
+  if (!std::isfinite(outgoing_range) || outgoing_range <= 0.0)
+  {
+    return false;
+  }
+
+  const V3D target_world =
+      sensor_at_transmit + outgoing_range * ray_world;
+  const M3D end_rotation = scan_end_state.rot.toRotationMatrix();
+  const V3D target_imu_end =
+      end_rotation.transpose() * (target_world - scan_end_state.pos);
+  const V3D target_sensor_end =
+      sensor_to_imu.transpose() * (target_imu_end - sensor_in_imu);
+  point.x = target_sensor_end.x();
+  point.y = target_sensor_end.y();
+  point.z = target_sensor_end.z();
+
+  // First-order covariance transport for the measured ray. The two-way path
+  // changes range slightly; its pose uncertainty is handled by the filter.
+  measurement_rotation = sensor_to_imu.transpose() *
+      end_rotation.transpose() * transmit_pose.rotation * sensor_to_imu;
+  return true;
+}
+
+void ImuProcess::ClearAcousticTimingMarkers(PointCloudXYZI &scan)
+{
+  for (auto &point : scan.points)
+  {
+    point.normal_x = 0.0F;
+    point.normal_y = 0.0F;
+    point.normal_z = 0.0F;
+  }
+}
+
 void ImuProcess::UndistortPcl(
     const MeasureGroup &meas,
     Ekf &kf_state,
@@ -599,19 +743,34 @@ void ImuProcess::UndistortPcl(
     acc_imu<<VEC_FROM_ARRAY(tail->acc);
     angvel_avr<<VEC_FROM_ARRAY(tail->gyr);
 
-    for(; it_pcl->curvature / double(1000) > head->offset_time; it_pcl --)
+    // Include the scan's earliest point in the first pose interval. The
+    // upstream strict comparison leaves a point at exactly t=0 distorted.
+    for(; it_pcl->curvature / double(1000) > head->offset_time ||
+          (head == IMUpose.begin() &&
+           it_pcl->curvature / double(1000) >= head->offset_time);
+        it_pcl --)
     {
       const double dt = it_pcl->curvature / double(1000) - head->offset_time;
+      M3D measurement_rotation;
+      if (CompensateAcousticPoint(
+              *it_pcl, imu_state, measurement_rotation))
+      {
+        if (!scan_measurement_covariances_.empty())
+        {
+          const std::size_t index = it_pcl - pcl_out.points.begin();
+          scan_measurement_covariances_[index] =
+              measurement_rotation * scan_measurement_covariances_[index] *
+              measurement_rotation.transpose();
+        }
+        if (it_pcl == pcl_out.points.begin()) break;
+        continue;
+      }
 
-      /* Transform to the 'end' frame, using only the rotation
-       * Note: Compensation direction is INVERSE of Frame's moving direction
-       * So if we want to compensate a point at timestamp-i to the frame-e
-       * P_compensate = R_imu_e ^ T * (R_i * P_i + T_ei) where T_ei is represented in global frame */
+      /* Legacy instantaneous-return compensation. */
       M3D R_i(R_imu * Exp(angvel_avr, dt));
-      
       V3D P_i(it_pcl->x, it_pcl->y, it_pcl->z);
       V3D T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt - imu_state.pos);
-      V3D P_compensate = imu_state.offset_R_L_I.conjugate() * (imu_state.rot.conjugate() * (R_i * (imu_state.offset_R_L_I * P_i + imu_state.offset_T_L_I) + T_ei) - imu_state.offset_T_L_I);// not accurate!
+      V3D P_compensate = imu_state.offset_R_L_I.conjugate() * (imu_state.rot.conjugate() * (R_i * (imu_state.offset_R_L_I * P_i + imu_state.offset_T_L_I) + T_ei) - imu_state.offset_T_L_I);
       if (!scan_measurement_covariances_.empty())
       {
         const M3D rotation = imu_state.offset_R_L_I.toRotationMatrix().transpose() *
@@ -629,6 +788,7 @@ void ImuProcess::UndistortPcl(
       if (it_pcl == pcl_out.points.begin()) break;
     }
   }
+  ClearAcousticTimingMarkers(pcl_out);
 }
 
 void ImuProcess::UndistortPclFastLio(
@@ -722,9 +882,28 @@ void ImuProcess::UndistortPclFastLio(
     acc_imu << VEC_FROM_ARRAY(tail->acc);
     angvel_avr << VEC_FROM_ARRAY(tail->gyr);
 
-    for (; it_pcl->curvature / 1000.0 > head->offset_time; --it_pcl)
+    // Include the scan's earliest point in the first pose interval. The
+    // upstream strict comparison leaves a point at exactly t=0 distorted.
+    for (; it_pcl->curvature / 1000.0 > head->offset_time ||
+           (head == IMUpose.begin() &&
+            it_pcl->curvature / 1000.0 >= head->offset_time);
+         --it_pcl)
     {
       dt = it_pcl->curvature / 1000.0 - head->offset_time;
+      M3D measurement_rotation;
+      if (CompensateAcousticPoint(
+              *it_pcl, imu_state, measurement_rotation))
+      {
+        if (!scan_measurement_covariances_.empty())
+        {
+          const std::size_t index = it_pcl - pcl_out.points.begin();
+          scan_measurement_covariances_[index] =
+              measurement_rotation * scan_measurement_covariances_[index] *
+              measurement_rotation.transpose();
+        }
+        if (it_pcl == pcl_out.points.begin()) break;
+        continue;
+      }
       const M3D R_i(R_imu * Exp(angvel_avr, dt));
       const V3D P_i(it_pcl->x, it_pcl->y, it_pcl->z);
       const V3D T_ei(pos_imu + vel_imu * dt + 0.5 * acc_imu * dt * dt -
@@ -750,6 +929,7 @@ void ImuProcess::UndistortPclFastLio(
       if (it_pcl == pcl_out.points.begin()) break;
     }
   }
+  ClearAcousticTimingMarkers(pcl_out);
 }
 
 void ImuProcess::Process(

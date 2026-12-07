@@ -51,6 +51,7 @@
 #include <so3_math.h>
 #include <ament_index_cpp/get_package_share_directory.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <rclcpp/executors/multi_threaded_executor.hpp>
 #include <rclcpp/executors/single_threaded_executor.hpp>
 #include <Eigen/Core>
 #include <Eigen/Eigenvalues>
@@ -798,7 +799,16 @@ public:
         // Keep all timestamp-bearing sensor ingress off the mapping/backend
         // executors.  This prevents CPU-heavy registration from delaying IMU
         // or auxiliary callbacks until after the correction epoch has passed.
+        // Preserve FIFO execution within each sensor topic while allowing the
+        // independent topics to drain concurrently. A reentrant shared group
+        // can reorder two callbacks from the same subscription.
         sensor_callback_group_ = this->create_callback_group(
+            rclcpp::CallbackGroupType::MutuallyExclusive, false);
+        dvl_callback_group_ = this->create_callback_group(
+            rclcpp::CallbackGroupType::MutuallyExclusive, false);
+        pressure_callback_group_ = this->create_callback_group(
+            rclcpp::CallbackGroupType::MutuallyExclusive, false);
+        magnetometer_callback_group_ = this->create_callback_group(
             rclcpp::CallbackGroupType::MutuallyExclusive, false);
         // Sonar ingress has a dedicated executor. The callback only reserves
         // acquisition time and queues the raw message; conversion runs in a
@@ -851,13 +861,15 @@ public:
             [this](sensor_msgs::msg::Imu::UniquePtr message) {
                 imu_cbk(std::move(message));
             }, sensor_options);
-        aux_fusion_.create_subscriptions(*this, sensor_callback_group_);
+        aux_fusion_.create_subscriptions(
+            *this, dvl_callback_group_, pressure_callback_group_,
+            magnetometer_callback_group_);
         if (corrected_map_publish_enabled_)
         {
             pubCorrectedMap_ =
                 this->create_publisher<visualization_msgs::msg::MarkerArray>(
                     corrected_map_topic_,
-                    rclcpp::QoS(1).transient_local().reliable());
+                    rclcpp::QoS(256).transient_local().reliable());
         }
         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
         navigation_health_pub_ = this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
@@ -969,10 +981,20 @@ public:
                 backend_executor_->spin();
             });
         }
+        // IMU, magnetometer, pressure, and DVL exceed 1000 callbacks/s during
+        // 2x NTNU replay. Let their tiny, mutex-protected ingress callbacks run
+        // concurrently so low-rate DVL cannot sit behind high-rate topics.
         sensor_executor_ =
-            std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
+            std::make_unique<rclcpp::executors::MultiThreadedExecutor>(
+                rclcpp::ExecutorOptions(), 4);
         sensor_executor_->add_callback_group(
             sensor_callback_group_, this->get_node_base_interface());
+        sensor_executor_->add_callback_group(
+            dvl_callback_group_, this->get_node_base_interface());
+        sensor_executor_->add_callback_group(
+            pressure_callback_group_, this->get_node_base_interface());
+        sensor_executor_->add_callback_group(
+            magnetometer_callback_group_, this->get_node_base_interface());
         sensor_executor_thread_ = std::thread([this]() {
             sensor_executor_->spin();
         });
@@ -1055,16 +1077,18 @@ private:
             RCLCPP_WARN(this->get_logger(),
                         "No reliable 20-distinct-sample '%s' -> 'base_link' TF "
                         "initialization was available. Using an identity "
-                        "World -> camera_init pose.",
+                        "%s -> camera_init pose.",
+                        world_frame.c_str(),
                         world_frame.c_str());
         }
         else
         {
             RCLCPP_INFO(this->get_logger(),
-                        "Initialized World -> camera_init from %zu '%s' -> "
+                        "Initialized %s -> camera_init from %zu '%s' -> "
                         "'base_link' TF samples: translation [%.6f, %.6f, %.6f], "
                         "quaternion [%.6f, %.6f, %.6f, %.6f].",
-                        initial_pose_sample_count_, world_frame.c_str(),
+                        world_frame.c_str(), initial_pose_sample_count_,
+                        world_frame.c_str(),
                         translation.x(), translation.y(), translation.z(),
                         normalized.x(), normalized.y(), normalized.z(), normalized.w());
         }
@@ -1074,6 +1098,10 @@ private:
     {
         std::lock_guard<std::mutex> lock(initial_pose_mutex_);
         if (initial_world_pose_ready_) return;
+        // Magnetic ENU alignment owns the world-frame orientation. External
+        // world->base_link samples may still provide the initial translation
+        // and may be used for outlier rejection, but their orientation must
+        // not become a second attitude anchor.
 
         for (const auto &transform : message.transforms)
         {
@@ -1207,7 +1235,11 @@ private:
                         initial_pose_repeated_sample_count_, sample_count,
                         best_inliers.size());
             finalize_initial_world_pose_locked(
-                robust_translation, mean_orientation, false);
+                robust_translation,
+                aux_fusion_.mag_enu_alignment_enabled()
+                    ? Eigen::Quaterniond::Identity()
+                    : mean_orientation,
+                false);
             return;
         }
     }
@@ -1236,12 +1268,30 @@ private:
 
     void enqueue_sonar(sensor_msgs::msg::PointCloud2::UniquePtr message)
     {
-        const double timestamp = get_time_sec(message->header.stamp);
-        note_initial_pose_input(timestamp);
-        input_buffers_.NoteSonarReceipt(timestamp);
+        const double header_timestamp = get_time_sec(message->header.stamp);
+        double acquisition_begin_time = header_timestamp;
+        try
+        {
+            const PointCloudTiming timing = p_pre->inspect_timing(*message);
+            if (timing.has_point_time)
+                acquisition_begin_time += timing.begin_offset_seconds;
+        }
+        catch (const std::exception &error)
+        {
+            // The worker reports the complete conversion error. Reserve the
+            // header epoch here so the failed message can still release its
+            // event watermark instead of stalling navigation.
+            RCLCPP_WARN(
+                this->get_logger(),
+                "Could not inspect sonar point timing at %.9f: %s",
+                header_timestamp, error.what());
+        }
+        note_initial_pose_input(acquisition_begin_time);
+        input_buffers_.NoteSonarReceipt(acquisition_begin_time);
         {
             std::lock_guard<std::mutex> lock(sonar_ingress_mutex_);
-            sonar_ingress_queue_.push_back(std::move(message));
+            sonar_ingress_queue_.push_back(
+                {std::move(message), acquisition_begin_time});
         }
         sonar_ingress_condition_.notify_one();
     }
@@ -1250,7 +1300,7 @@ private:
     {
         while (true)
         {
-            sensor_msgs::msg::PointCloud2::UniquePtr message;
+            PendingSonarCloud pending;
             {
                 std::unique_lock<std::mutex> lock(sonar_ingress_mutex_);
                 sonar_ingress_condition_.wait(lock, [this]() {
@@ -1261,14 +1311,18 @@ private:
                 {
                     return;
                 }
-                message = std::move(sonar_ingress_queue_.front());
+                pending = std::move(sonar_ingress_queue_.front());
                 sonar_ingress_queue_.pop_front();
             }
-            const double timestamp = get_time_sec(message->header.stamp);
+            const double header_timestamp =
+                get_time_sec(pending.message->header.stamp);
             try
             {
-                ensure_sonar_frame_attached_to_body(message->header.frame_id);
-                standard_pcl_cbk(std::move(message));
+                ensure_sonar_frame_attached_to_body(
+                    pending.message->header.frame_id);
+                standard_pcl_cbk(
+                    std::move(pending.message),
+                    pending.acquisition_begin_time);
             }
             catch (const std::exception& error)
             {
@@ -1279,9 +1333,10 @@ private:
                     this->get_logger(),
                     "Sonar preprocessing failed at %.9f: %s. "
                     "Advancing the event watermark with an empty scan.",
-                    timestamp, error.what());
+                    header_timestamp, error.what());
                 input_buffers_.PushSonar(
-                    std::make_shared<PointCloudXYZI>(), timestamp);
+                    std::make_shared<PointCloudXYZI>(),
+                    pending.acquisition_begin_time);
             }
             catch (...)
             {
@@ -1289,31 +1344,45 @@ private:
                     this->get_logger(),
                     "Sonar preprocessing failed at %.9f with an unknown "
                     "exception. Advancing the event watermark with an empty "
-                    "scan.", timestamp);
+                    "scan.", header_timestamp);
                 input_buffers_.PushSonar(
-                    std::make_shared<PointCloudXYZI>(), timestamp);
+                    std::make_shared<PointCloudXYZI>(),
+                    pending.acquisition_begin_time);
             }
         }
     }
 
-    void standard_pcl_cbk(sensor_msgs::msg::PointCloud2::UniquePtr msg)
+    void standard_pcl_cbk(
+        sensor_msgs::msg::PointCloud2::UniquePtr msg,
+        double acquisition_begin_time)
     {
-        const double cur_time = get_time_sec(msg->header.stamp);
         PointCloudXYZI::Ptr ptr(new PointCloudXYZI());
         // Conversion remains outside the shared input lock.
         p_pre->process(msg, ptr);
-        if (!input_buffers_.PushSonar(ptr, cur_time))
+        if (!input_buffers_.PushSonar(ptr, acquisition_begin_time))
         {
             RCLCPP_WARN_THROTTLE(
                 this->get_logger(), *this->get_clock(), 2000,
                 "Dropped sonar scan with invalid, duplicate, or out-of-order "
                 "acquisition timestamp %.9f.",
-                cur_time);
+                acquisition_begin_time);
         }
     }
 
     void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
     {
+        const auto &a = msg_in->linear_acceleration;
+        const auto &w = msg_in->angular_velocity;
+        if (!uwfl2::imu_sample_uses_si_units(
+                V3D(a.x, a.y, a.z), V3D(w.x, w.y, w.z)))
+        {
+            RCLCPP_WARN_THROTTLE(
+                this->get_logger(), *this->get_clock(), 2000,
+                "Rejected IMU sample outside the ROS SI-unit bounds "
+                "(acceleration m/s^2, angular velocity rad/s)."
+            );
+            return;
+        }
         note_initial_pose_input(get_time_sec(msg_in->header.stamp));
         sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
         input_buffers_.PushImu(msg);
@@ -1437,7 +1506,14 @@ private:
         {
             packet_begin_time = first_imu_time;
         }
-        const double target_packet_end_time = packet_begin_time + imu_only_packet_duration();
+        // NavigationPacketPrecedesSonar may select a real IMU sample just
+        // before a scan even when the nominal 10 ms packet endpoint lies a
+        // fraction of a millisecond inside that scan. Clamp the requested
+        // endpoint to the acquisition boundary; otherwise the sonar watermark
+        // rejects the packet forever and neither path can advance.
+        const double target_packet_end_time =
+            input_buffers_.NavigationPacketEndTime(
+                packet_begin_time, imu_only_packet_duration());
         const double propagation_horizon =
             input_buffers_.PropagationWatermark(latest_imu_time);
         if (propagation_horizon < target_packet_end_time - 1e-6)
@@ -1886,8 +1962,11 @@ private:
                 return;
             }
 
+            const double prediction_horizon = std::min(
+                pending_sonar_time, odometry_prediction_observation_time_);
             const auto imu_samples = input_buffers_.PredictionSamples(
-                odometry_prediction_time_, odometry_prediction_correction_time_);
+                odometry_prediction_time_, odometry_prediction_correction_time_,
+                prediction_horizon);
             if (imu_samples.size() < 2U)
             {
                 return;
@@ -2160,6 +2239,12 @@ private:
         add("dvl_recently_fused", dvl_ok ? "true" : "false");
         add("pressure_received", aux_fusion_.pressure_enabled() && available(aux.pressure_stamp, 2.0 * aux.pressure_timeout) ? "true" : "false");
         add("magnetometer_received", aux_fusion_.mag_enabled() && available(aux.magnetometer_stamp, 2.0 * aux.magnetometer_timeout) ? "true" : "false");
+        add("magnetometer_enu_alignment_enabled",
+            aux_fusion_.mag_enu_alignment_enabled() ? "true" : "false");
+        add("magnetometer_enu_alignment_applied",
+            aux_fusion_.mag_enu_alignment_applied() ? "true" : "false");
+        add("magnetometer_declination_deg",
+            std::to_string(aux_fusion_.mag_declination_deg()));
         add("state_timestamp", std::to_string(frontier));
         add("latest_imu_timestamp", std::to_string(imu_stamp));
         add("latest_sonar_timestamp", std::to_string(sonar_stamp));
@@ -2196,6 +2281,9 @@ private:
         add("aux_considered", std::to_string(aux_considered_count_));
         add("aux_applied", std::to_string(aux_applied_count_));
         add("aux_late_dropped", std::to_string(late_aux_count_));
+        add("dvl_late_dropped", std::to_string(late_dvl_count_));
+        add("pressure_late_dropped", std::to_string(late_pressure_count_));
+        add("magnetometer_late_dropped", std::to_string(late_magnetometer_count_));
         add("sonar_received", std::to_string(sonar_received));
         add("sonar_late_dropped", std::to_string(sonar_late_dropped));
         add("sonar_nonmonotonic_dropped",
@@ -2464,6 +2552,9 @@ private:
                     process_begin_time, Measures.lidar_end_time);
                 const auto late = aux_fusion_.take_late_measurement_counts();
                 late_aux_count_ += late.total();
+                late_dvl_count_ += late.dvl;
+                late_pressure_count_ += late.pressure;
+                late_magnetometer_count_ += late.magnetometer;
                 if (aux_timeline_started_ && late.total() > 0)
                     RCLCPP_WARN_THROTTLE(
                         this->get_logger(), *this->get_clock(), 5000,
@@ -2521,6 +2612,17 @@ private:
             input_buffers_.last_processed_time = Measures.lidar_end_time;
             update_state_outputs();
             processing_stage_.store(4, std::memory_order_relaxed);
+
+            if (aux_fusion_.mag_enu_alignment_enabled() &&
+                !aux_fusion_.mag_enu_alignment_applied())
+            {
+                RCLCPP_WARN_THROTTLE(
+                    this->get_logger(), *this->get_clock(), 5000,
+                    "Waiting for a valid calibrated magnetic sample before "
+                    "initializing the ENU map frame.");
+                processing_stage_.store(0, std::memory_order_relaxed);
+                return;
+            }
 
             if (imu_only_measure)
             {
@@ -2814,7 +2916,10 @@ private:
     {
         try
         {
-            const PointCloudXYZI snapshot = corrected_mapping_snapshot();
+            // Persist exactly the same one-point-per-display-voxel geometry
+            // used by /uwfl2/corrected_map.  The old implementation wrote the
+            // dense corrected snapshot, so the saved PCD did not match RViz.
+            const PointCloudXYZI snapshot = corrected_map_display_snapshot();
             if (snapshot.empty())
             {
                 res->success = false;
@@ -2824,7 +2929,7 @@ private:
             {
                 const auto saved_path = save_to_pcd(snapshot);
                 res->success = true;
-                res->message = "Corrected map saved to " + saved_path + " with " +
+                res->message = "RViz corrected map saved to " + saved_path + " with " +
                                std::to_string(snapshot.size()) + " points.";
                 RCLCPP_INFO(this->get_logger(), "%s", res->message.c_str());
             }
@@ -2954,6 +3059,25 @@ private:
         return selected;
     }
 
+    PointCloudXYZI corrected_map_display_snapshot() const
+    {
+        const PointCloudXYZI corrected = corrected_mapping_snapshot();
+        uwfl2::CorrectedMapDisplayVoxels voxels(corrected_map_voxel_size_);
+        PointCloudXYZI display;
+        display.reserve(corrected.size());
+        for (const PointType &point : corrected.points)
+        {
+            if (voxels.insert(point.x, point.y, point.z))
+            {
+                display.push_back(point);
+            }
+        }
+        display.width = static_cast<std::uint32_t>(display.size());
+        display.height = 1;
+        display.is_dense = false;
+        return display;
+    }
+
     void enqueue_mapping_scan_for_visualization(const MappingScan &scan)
     {
         if (!corrected_map_publish_enabled_ || !pubCorrectedMap_ ||
@@ -2965,6 +3089,8 @@ private:
         }
 
         std::lock_guard<std::mutex> lock(corrected_map_queue_mutex_);
+        latest_corrected_map_sensor_time_ =
+            std::max(latest_corrected_map_sensor_time_, scan.timestamp);
         if (corrected_map_queue_.size() >= 256U)
         {
             corrected_map_queue_.clear();
@@ -3673,19 +3799,67 @@ private:
             const PointCloudXYZI snapshot = corrected_mapping_snapshot();
             const PointCloudXYZI display_snapshot =
                 select_new_corrected_map_display_points(snapshot, true);
+            double snapshot_timestamp = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(corrected_map_queue_mutex_);
+                snapshot_timestamp = latest_corrected_map_sensor_time_;
+            }
             next_corrected_map_marker_id_ = 1;
-            visualization_msgs::msg::MarkerArray output;
+            visualization_msgs::msg::MarkerArray clear_output;
             visualization_msgs::msg::Marker clear;
             clear.header.frame_id = "camera_init";
-            clear.header.stamp = this->get_clock()->now();
-            clear.action = visualization_msgs::msg::Marker::DELETEALL;
-            output.markers.push_back(clear);
-            if (!display_snapshot.empty())
+            if (snapshot_timestamp > 0.0)
             {
-                output.markers.push_back(mapping_points_marker(
-                    display_snapshot, 0, clear.header.stamp));
+                const auto nanoseconds = static_cast<std::int64_t>(
+                    std::llround(snapshot_timestamp * 1e9));
+                clear.header.stamp = rclcpp::Time(nanoseconds, RCL_ROS_TIME);
             }
-            pubCorrectedMap_->publish(output);
+            clear.action = visualization_msgs::msg::Marker::DELETEALL;
+            clear_output.markers.push_back(clear);
+            pubCorrectedMap_->publish(clear_output);
+
+            // A complete 1 mm display map can exceed the practical DDS sample
+            // size when encoded as one SPHERE_LIST. Publish bounded reliable
+            // chunks instead. Transient history retains the clear + chunks so
+            // late RViz/detector subscribers reconstruct the same map.
+            constexpr std::size_t maximum_points_per_marker = 250000U;
+            std::size_t chunk_count = 0U;
+            for (std::size_t begin = 0U; begin < display_snapshot.size();
+                 begin += maximum_points_per_marker)
+            {
+                const std::size_t end = std::min(
+                    display_snapshot.size(), begin + maximum_points_per_marker);
+                PointCloudXYZI chunk;
+                chunk.points.insert(
+                    chunk.points.end(), display_snapshot.points.begin() + begin,
+                    display_snapshot.points.begin() + end);
+                chunk.width = static_cast<std::uint32_t>(chunk.size());
+                chunk.height = 1;
+                chunk.is_dense = false;
+                visualization_msgs::msg::MarkerArray chunk_output;
+                chunk_output.markers.push_back(mapping_points_marker(
+                    chunk, static_cast<std::int32_t>(chunk_count), clear.header.stamp));
+                pubCorrectedMap_->publish(chunk_output);
+                ++chunk_count;
+            }
+
+            visualization_msgs::msg::MarkerArray complete_output;
+            visualization_msgs::msg::Marker complete;
+            complete.header = clear.header;
+            complete.ns = "uwfl2_corrected_map_resync_complete";
+            complete.id = 0;
+            complete.action = visualization_msgs::msg::Marker::ADD;
+            complete.type = visualization_msgs::msg::Marker::POINTS;
+            complete.pose.orientation.w = 1.0;
+            complete.scale.x = complete.scale.y = corrected_map_point_size_;
+            complete.color.a = 0.0F;
+            complete_output.markers.push_back(complete);
+            pubCorrectedMap_->publish(complete_output);
+            next_corrected_map_marker_id_ = static_cast<std::int32_t>(chunk_count);
+            RCLCPP_INFO(
+                this->get_logger(),
+                "Published corrected-map resynchronization: %zu points in %zu chunks",
+                display_snapshot.size(), chunk_count);
             return;
         }
 
@@ -3695,25 +3869,35 @@ private:
             scans.swap(corrected_map_queue_);
         }
 
-        PointCloudXYZI display_cloud;
-        double latest_timestamp = -1.0;
+        // Preserve scan ownership and acquisition time. Merging every scan
+        // drained by this wall timer into one marker assigned all points the
+        // newest timestamp, making a sensor-time rolling window depend on
+        // rosbag rate and CPU scheduling.
+        visualization_msgs::msg::MarkerArray output;
         for (const MappingScan &scan : scans)
         {
+            PointCloudXYZI display_cloud;
             append_mapping_scan_display_points(scan, display_cloud);
-            latest_timestamp = std::max(latest_timestamp, scan.timestamp);
-        }
-        if (!display_cloud.empty())
-        {
+            if (!std::isfinite(scan.timestamp) || scan.timestamp <= 0.0)
+            {
+                continue;
+            }
             display_cloud.width =
                 static_cast<std::uint32_t>(display_cloud.size());
             display_cloud.height = 1;
             display_cloud.is_dense = false;
-            visualization_msgs::msg::MarkerArray output;
             const auto nanoseconds = static_cast<std::int64_t>(
-                std::llround(latest_timestamp * 1e9));
+                std::llround(scan.timestamp * 1e9));
+            // Publish an empty ADD marker as a timestamped heartbeat when a
+            // scan contributes no new display voxel. RViz is unchanged, while
+            // rolling-window consumers can still advance sensor time, expire
+            // old points, and distinguish "no new voxel" from stopped input.
             output.markers.push_back(mapping_points_marker(
                 display_cloud, next_corrected_map_marker_id_++,
                 rclcpp::Time(nanoseconds, RCL_ROS_TIME)));
+        }
+        if (!output.markers.empty())
+        {
             pubCorrectedMap_->publish(output);
         }
     }
@@ -4134,16 +4318,20 @@ private:
 
     uwfl2::MappingInputBuffers input_buffers_;
     AuxiliarySensorFusion aux_fusion_;
+    struct PendingSonarCloud
+    {
+        sensor_msgs::msg::PointCloud2::UniquePtr message;
+        double acquisition_begin_time = 0.0;
+    };
     std::mutex sonar_ingress_mutex_;
     std::condition_variable sonar_ingress_condition_;
-    std::deque<sensor_msgs::msg::PointCloud2::UniquePtr>
-        sonar_ingress_queue_;
+    std::deque<PendingSonarCloud> sonar_ingress_queue_;
     bool sonar_ingress_stopping_ = false;
     std::thread sonar_preprocess_thread_;
     std::unique_ptr<rclcpp::executors::SingleThreadedExecutor>
         lidar_executor_;
     std::thread lidar_executor_thread_;
-    std::unique_ptr<rclcpp::executors::SingleThreadedExecutor>
+    std::unique_ptr<rclcpp::executors::MultiThreadedExecutor>
         sensor_executor_;
     std::thread sensor_executor_thread_;
     std::string sonar_condition_ = "initializing";
@@ -4167,6 +4355,9 @@ private:
     std::size_t aux_considered_count_ = 0;
     std::size_t aux_applied_count_ = 0;
     std::size_t late_aux_count_ = 0;
+    std::size_t late_dvl_count_ = 0;
+    std::size_t late_pressure_count_ = 0;
+    std::size_t late_magnetometer_count_ = 0;
     double last_dvl_applied_time_ = -1.0;
     std::unique_ptr<uwfl2::loop_closure::LoopClosureManager> loop_closure_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
@@ -4180,6 +4371,9 @@ private:
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl_pc_;
     rclcpp::Subscription<tf2_msgs::msg::TFMessage>::SharedPtr initial_pose_tf_sub_;
     rclcpp::CallbackGroup::SharedPtr sensor_callback_group_;
+    rclcpp::CallbackGroup::SharedPtr dvl_callback_group_;
+    rclcpp::CallbackGroup::SharedPtr pressure_callback_group_;
+    rclcpp::CallbackGroup::SharedPtr magnetometer_callback_group_;
     rclcpp::CallbackGroup::SharedPtr lidar_callback_group_;
     rclcpp::CallbackGroup::SharedPtr processing_callback_group_;
     rclcpp::CallbackGroup::SharedPtr prediction_callback_group_;
@@ -4225,6 +4419,7 @@ private:
     std::int32_t next_corrected_map_marker_id_ = 1;
     std::mutex corrected_map_queue_mutex_;
     MappingScanQueue corrected_map_queue_;
+    double latest_corrected_map_sensor_time_ = 0.0;
     uwfl2::CorrectedMapDisplayVoxels corrected_map_display_voxels_{0.15};
     MainEkf odometry_prediction_kf_;
     Eigen::Matrix<double, process_noise_ikfom::DOF,

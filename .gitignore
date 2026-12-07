@@ -12,6 +12,7 @@ config/lidar_debug.yaml
 AIContext/*.md
 .claude/*
 test/*
+!test/test_preprocess_timing.cpp
 .agents/
 .codex/
 tools/*

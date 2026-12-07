@@ -46,8 +46,20 @@ bool MappingInputBuffers::NavigationPacketPrecedesSonar(
                time_buffer.front() - kAcquisitionTimeTolerance;
 }
 
+double MappingInputBuffers::NavigationPacketEndTime(
+    double packet_begin_time, double packet_duration) const
+{
+    double packet_end_time = packet_begin_time + packet_duration;
+    if (!lidar_buffer.empty() && !time_buffer.empty())
+    {
+        packet_end_time = std::min(packet_end_time, time_buffer.front());
+    }
+    return packet_end_time;
+}
+
 std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> MappingInputBuffers::PredictionSamples(
-    double prediction_time, double correction_time)
+    double prediction_time, double correction_time,
+    double prediction_horizon)
 {
     std::lock_guard<std::mutex> lock(odometry_prediction_imu_mutex);
     if (odometry_prediction_imu_buffer.size() < 2U)
@@ -61,9 +73,23 @@ std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> MappingInputBuffers::Predicti
     {
         ++begin;
     }
+    std::size_t end = begin + 1U;
+    while (end < odometry_prediction_imu_buffer.size() &&
+           get_time_sec(odometry_prediction_imu_buffer[end]->header.stamp) <=
+               prediction_horizon + 1e-9)
+    {
+        ++end;
+    }
+    // Retain the first sample beyond the horizon so the caller can identify a
+    // segment that crosses a pending sonar or correction epoch.  Do not copy
+    // the potentially large accelerated-replay backlog on every 100 Hz tick.
+    if (end < odometry_prediction_imu_buffer.size())
+    {
+        ++end;
+    }
     std::vector<sensor_msgs::msg::Imu::ConstSharedPtr> samples(
         odometry_prediction_imu_buffer.begin() + begin,
-        odometry_prediction_imu_buffer.end());
+        odometry_prediction_imu_buffer.begin() + end);
     // The main filter can still correct any epoch after its latest correction.
     // Pruning against prediction_time loses the history required for that reset.
     while (odometry_prediction_imu_buffer.size() > 2U &&
@@ -103,6 +129,7 @@ MappingInputBuffers::SonarWatermark(
     {
         return result;
     }
+
 
     // A received scan can be in either of two stages: raw/preprocessing
     // (pending_sonar_timestamps) or converted/queued (time_buffer).  Both are
@@ -232,10 +259,13 @@ void MappingInputBuffers::PushImu(const sensor_msgs::msg::Imu::ConstSharedPtr &m
             odometry_prediction_imu_buffer.clear();
         }
         odometry_prediction_imu_buffer.push_back(message);
-        while (odometry_prediction_imu_buffer.size() > 4000U)
-        {
-            odometry_prediction_imu_buffer.pop_front();
-        }
+        // PredictionSamples prunes history only after the main filter has
+        // corrected beyond it.  A count-based rolling window is incorrect
+        // under accelerated replay: callbacks can fill the window before the
+        // front end reaches the corresponding sensor epoch, deleting the IMU
+        // sample that brackets the corrected state.  The queued future samples
+        // are shared pointers and are released as the correction frontier
+        // advances.
     }
     mtx_buffer.unlock();
 }

@@ -65,8 +65,11 @@ public:
 
     void load_parameters(rclcpp::Node &node);
 
-    void create_subscriptions(rclcpp::Node &node,
-                              const rclcpp::CallbackGroup::SharedPtr &callback_group = nullptr);
+    void create_subscriptions(
+        rclcpp::Node &node,
+        const rclcpp::CallbackGroup::SharedPtr &dvl_callback_group,
+        const rclcpp::CallbackGroup::SharedPtr &pressure_callback_group,
+        const rclcpp::CallbackGroup::SharedPtr &mag_callback_group);
 
     std::vector<TimedMeasurement> take_timed_measurements(double begin_time,
                                                           double end_time);
@@ -104,6 +107,9 @@ public:
     bool dvl_enabled() const;
     bool pressure_enabled() const;
     bool mag_enabled() const;
+    bool mag_enu_alignment_enabled() const;
+    bool mag_enu_alignment_applied() const;
+    double mag_declination_deg() const;
     double dvl_b_init_cov() const;
     double pressure_b_init_cov() const;
 
@@ -214,12 +220,11 @@ private:
 
     void mag_callback(const MagMsg::ConstSharedPtr msg);
 
-    // The complete magnetometer pose is configured as p_M_B and R_BM. A
-    // magnetic-field message is a free vector, so only R_BM acts on its value;
-    // p_M_B remains available to position-dependent magnetic models.
-    V3D mag_corrected(const MagMsg &msg) const;
+    // Apply sensor-frame hard/soft-iron calibration, then rotate the free
+    // magnetic-field vector into the FAST-LIO body frame.
+    V3D magnetic_field_body(const MagMsg &msg) const;
 
-    M3D mag_calibrated_covariance() const;
+    M3D magnetic_field_covariance() const;
 
     void reset_mag_reference_locked();
 
@@ -236,14 +241,18 @@ private:
 
     bool apply_mag_update(const MagMsg &msg, Ekf &kf);
 
+    bool align_filter_to_enu(const V3D &magnetic_body, Ekf &kf);
+
     bool dvl_enable_ = false;
     bool pressure_enable_ = false;
     bool mag_enable_ = false;
+    bool mag_fuse_heading_ = true;
     std::string dvl_topic_ = "/auv/dvl";
     std::string pressure_topic_ = "/auv/pressure/scaled2";
     std::string mag_topic_ = "/auv/imu/magnetic_field";
     double dvl_frequency_ = 15.0;
     double dvl_timeout_ = 0.25;
+    double dvl_max_transport_delay_ = 0.0;
     double pressure_timeout_ = 0.25;
     double mag_timeout_ = 0.25;
     double dvl_velocity_cov_ = 4e-4;
@@ -262,7 +271,13 @@ private:
     bool pressure_reference_pose_ready_ = false;
     double last_pressure_raw_ = 0.0;
     bool last_pressure_raw_valid_ = false;
-    double mag_cov_ = 1849.0;
+    double mag_cov_ = 1.849e-11;
+    V3D mag_hard_iron_ = V3D::Zero();
+    M3D mag_soft_iron_ = M3D::Identity();
+    M3D mag_sensor_to_body_ = M3D::Identity();
+    bool mag_enu_alignment_enable_ = false;
+    bool mag_enu_alignment_applied_ = false;
+    double mag_declination_deg_ = 0.0;
     static constexpr int kMagReferenceSamples = 20;
     V3D mag_reference_sum_local_ = V3D::Zero();
     std::vector<V3D> mag_reference_samples_local_;
@@ -282,13 +297,6 @@ private:
     // the measurement; pressure_R_ completes the configured sensor pose.
     V3D pressure_T_ = V3D::Zero();
     M3D pressure_R_ = M3D::Identity();
-    // Magnetometer origin in body coordinates. Translation does not act on a
-    // free magnetic-field vector in the spatially uniform heading model.
-    V3D mag_T_ = V3D::Zero();
-    M3D mag_R_BM_ = M3D::Identity();
-    V3D mag_hard_iron_ = V3D::Zero();
-    M3D mag_soft_iron_ = M3D::Identity();
-
     mutable std::mutex mutex_;
     std::deque<DvlMsg::ConstSharedPtr> dvl_buffer_;
     std::deque<PressureMsg::ConstSharedPtr> pressure_buffer_;
