@@ -40,6 +40,7 @@ def generate_launch_description():
             ],
             remappings=common_remappings + [
                 ('/Odometry', prefix + '/Odometry'),
+                ('/OdometryLocal', prefix + '/OdometryLocal'),
                 ('/uwfl2/navigation_health', prefix + '/navigation_health'),
                 ('/uwfl2/sonar_diagnostics', prefix + '/sonar_diagnostics'),
                 ('/uwfl2/loop_closure_diagnostics',

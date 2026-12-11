@@ -57,6 +57,7 @@
 #include <Eigen/Eigenvalues>
 #include <Eigen/Geometry>
 #include "IMU_Processing.hpp"
+#include "accelerometer_bias_observer.hpp"
 #include "laser_mapping_node.hpp"
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
@@ -123,6 +124,8 @@ bool imu_orientation_ref_ready = false;
 Eigen::Quaterniond imu_orientation_ref = Eigen::Quaterniond::Identity();
 bool accel_attitude_ref_ready = false;
 double accel_attitude_cov = 1.2184697e-3;  // (2 deg)^2
+bool accel_attitude_use_raw_gravity = false;
+V3D accel_attitude_reference_up = V3D::UnitZ();
 double accel_attitude_norm_gate = 2.0;
 double filter_size_surf_min = 0, filter_size_map_min = 0;
 double cube_len = 0, total_distance = 0, lidar_end_time = 0, first_lidar_time = 0.0;
@@ -426,7 +429,7 @@ void update_state_outputs()
 }
 
 bool apply_imu_orientation_update(const sensor_msgs::msg::Imu::ConstSharedPtr &imu_msg,
-                                  MainEkf &filter)
+                                  MainEkf &filter, bool gravity_leveled)
 {
     if (!imu_msg || imu_msg->orientation_covariance[0] < 0.0)
     {
@@ -445,6 +448,11 @@ bool apply_imu_orientation_update(const sensor_msgs::msg::Imu::ConstSharedPtr &i
     if (!imu_orientation_ref_ready)
     {
         imu_orientation_ref = q_meas;
+        if (gravity_leveled)
+        {
+            const Eigen::Quaterniond local_from_body(filter.get_x().rot.toRotationMatrix());
+            imu_orientation_ref = q_meas * local_from_body.conjugate();
+        }
         imu_orientation_ref_ready = true;
         return false;
     }
@@ -492,20 +500,43 @@ bool apply_imu_orientation_update(const sensor_msgs::msg::Imu::ConstSharedPtr &i
 
 bool apply_accel_attitude_update(
     const std::deque<sensor_msgs::msg::Imu::ConstSharedPtr> &imu_msgs,
-    MainEkf &filter)
+    MainEkf &filter, bool level_reference, double acceleration_scale,
+    const V3D &independent_accel_bias)
 {
     if (imu_msgs.empty()) return false;
-    V3D acc_meas = V3D::Zero();
-    for (const auto &sample : imu_msgs)
-    {
-        acc_meas += V3D(sample->linear_acceleration.x,
-                        sample->linear_acceleration.y,
-                        sample->linear_acceleration.z);
-    }
-    acc_meas /= static_cast<double>(imu_msgs.size());
-
     state_ikfom state = filter.get_x();
-    acc_meas -= V3D(state.ba[0], state.ba[1], state.ba[2]);
+    // The update is at the newest sample. Rotate older specific-force
+    // vectors into that body frame before averaging.
+    const auto force = [](const auto &sample) {
+        const auto &a = sample->linear_acceleration;
+        return V3D(a.x, a.y, a.z);
+    };
+    const auto gyro = [](const auto &sample) {
+        const auto &w = sample->angular_velocity;
+        return V3D(w.x, w.y, w.z);
+    };
+    auto newer = imu_msgs.rbegin();
+    M3D latest_from_sample = M3D::Identity();
+    V3D acc_meas = force(*newer);
+    M3D bias_axes = M3D::Identity();
+    std::size_t count = 1;
+    for (auto older = std::next(newer); older != imu_msgs.rend(); ++older, ++newer)
+    {
+        const double dt = get_time_sec((*newer)->header.stamp) -
+                          get_time_sec((*older)->header.stamp);
+        if (dt <= 0.0 || dt > 0.1) break;
+        const V3D omega = 0.5 * (gyro(*newer) + gyro(*older)) - state.bg;
+        latest_from_sample *= Exp(omega, -dt);
+        acc_meas += latest_from_sample * force(*older);
+        bias_axes += latest_from_sample;
+        ++count;
+    }
+    acc_meas /= static_cast<double>(count);
+    if (accel_attitude_use_raw_gravity)
+        acc_meas -= (bias_axes / static_cast<double>(count)) * independent_accel_bias;
+    else
+        acc_meas = acceleration_scale * acc_meas -
+            (bias_axes / static_cast<double>(count)) * state.ba;
     const double acc_norm = acc_meas.norm();
     if (!std::isfinite(acc_norm) || acc_norm < 1e-6 ||
         std::abs(acc_norm - initial_gravity_estimate) > accel_attitude_norm_gate)
@@ -519,8 +550,14 @@ bool apply_accel_attitude_update(
     {
         grav_local = V3D(0.0, 0.0, -initial_gravity_estimate);
     }
-    const V3D predicted =
-        state.rot.toRotationMatrix().transpose() * (-grav_local.normalized());
+    if (initialize_from_filter_gravity)
+        accel_attitude_reference_up = -grav_local.normalized();
+    V3D up = -grav_local.normalized();
+    if (level_reference)
+        up = V3D::UnitZ();
+    else if (accel_attitude_use_raw_gravity)
+        up = accel_attitude_reference_up;
+    const V3D predicted = state.rot.toRotationMatrix().transpose() * up;
     // IMU initialization has already estimated gravity from the stationary
     // startup window. Condition the attitude covariance on that same prior
     // once, without allowing the first post-init (possibly moving) sample to
@@ -533,10 +570,7 @@ bool apply_accel_attitude_update(
         return false;
     }
 
-    Eigen::Quaterniond predicted_to_measured =
-        Eigen::Quaterniond::FromTwoVectors(predicted, measured);
-    predicted_to_measured.normalize();
-    V3D residual = -Log(predicted_to_measured.toRotationMatrix());
+    V3D residual = -Log(Eigen::Quaterniond::FromTwoVectors(predicted, measured).toRotationMatrix());
     residual -= predicted * residual.dot(predicted);
     if (!residual.allFinite())
     {
@@ -550,8 +584,7 @@ bool apply_accel_attitude_update(
     // attitude block would also condition the unobserved rotation about
     // gravity as if its residual were zero, making heading spuriously
     // overconfident.  The tangent-plane projector keeps that yaw gauge free.
-    const M3D tilt_projector =
-        M3D::Identity() - predicted * predicted.transpose();
+    const M3D tilt_projector = M3D::Identity() - predicted * predicted.transpose();
     H.block<3, 3>(0, 3) = tilt_projector;
     const M3D R = M3D::Identity() * std::max(1e-8, accel_attitude_cov);
     const M3D S = H * P * H.transpose() + R;
@@ -560,8 +593,14 @@ bool apply_accel_attitude_update(
     {
         return false;
     }
-    const Eigen::Matrix<double, state_ikfom::DOF, 3> K =
+    Eigen::Matrix<double, state_ikfom::DOF, 3> K =
         P * H.transpose() * ldlt.solve(M3D::Identity());
+    if (accel_attitude_use_raw_gravity)
+    {
+        const M3D tilt_gain = tilt_projector * K.block<3, 3>(3, 0);
+        K.setZero();
+        K.block<3, 3>(3, 0) = tilt_gain;
+    }
     const Eigen::Matrix<double, state_ikfom::DOF, 1> dx = K * residual;
     if (!dx.allFinite())
     {
@@ -582,12 +621,28 @@ bool apply_accel_attitude_update(
     return true;
 }
 
-void publish_odometry(const rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped, std::unique_ptr<tf2_ros::TransformBroadcaster> & tf_br)
+Eigen::Matrix<double, state_ikfom::DIM, 1>
+mapping_process_model(state_ikfom &state, const input_ikfom &input)
 {
-    const auto odometry = uwfl2::make_odometry(
-        state_point, kf.get_P(), get_ros_time(lidar_end_time), geoQuat);
-    pubOdomAftMapped->publish(odometry);
-    tf_br->sendTransform(uwfl2::make_odometry_transform(odometry));
+    auto derivative = get_f(state, input);
+    if (p_imu->HasFixedGravityDirection())
+    {
+        const V3D gravity(state.grav[0], state.grav[1], state.grav[2]);
+        derivative.segment<3>(12) -= gravity + state.grav.length * V3D::UnitZ();
+    }
+    return derivative;
+}
+
+Eigen::Matrix<double, state_ikfom::DIM, state_ikfom::DOF>
+mapping_process_jacobian(state_ikfom &state, const input_ikfom &input)
+{
+    auto jacobian = df_dx(state, input);
+    // In a leveled map the physical gravity direction is fixed by its axes.
+    // Leave the S2 block in the shared state layout with positive covariance
+    // for IKFoM's inverse, but decouple it from the physical state.
+    if (p_imu->HasFixedGravityDirection())
+        jacobian.block<3, 2>(12, 21).setZero();
+    return jacobian;
 }
 
 void h_share_model(state_ikfom &s, esekfom::dyn_share_datastruct<double> &ekfom_data)
@@ -872,6 +927,7 @@ public:
                     rclcpp::QoS(256).transient_local().reliable());
         }
         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
+        local_odometry_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("/OdometryLocal", 20);
         navigation_health_pub_ = this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
             "/uwfl2/navigation_health", 1);
         sonar_diagnostics_pub_ = this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
@@ -1064,13 +1120,28 @@ private:
         world_to_camera_init.transform.rotation.y = normalized.y();
         world_to_camera_init.transform.rotation.z = normalized.z();
         world_to_camera_init.transform.rotation.w = normalized.w();
+        world_from_local_ = world_to_camera_init;
+        initial_world_pose_ready_ = true;
+        if (aux_fusion_.mag_enabled())
+        {
+            // Local mapping is already running. The external pose provides
+            // only the translation, and the compass will supply the yaw.
+            if (fallback)
+                RCLCPP_INFO(this->get_logger(), "Using a zero origin for magnetic ENU alignment.");
+            else
+                RCLCPP_INFO(this->get_logger(), "Using the external TF origin for magnetic ENU alignment.");
+            return;
+        }
         static_tf_broadcaster_->sendTransform(world_to_camera_init);
+        world_tf_available_ = true;
+
+        level_initial_frame_ = fallback && world_frame == "enu";
+        p_imu->set_level_initial_frame(level_initial_frame_);
 
         // Pressure is evaluated in World vertical, so it needs the same
         // camera_init pose selected for the static transform.
         aux_fusion_.set_camera_init_pose_in_world(
             translation, normalized.toRotationMatrix());
-        initial_world_pose_ready_ = true;
 
         if (fallback)
         {
@@ -1236,7 +1307,7 @@ private:
                         best_inliers.size());
             finalize_initial_world_pose_locked(
                 robust_translation,
-                aux_fusion_.mag_enu_alignment_enabled()
+                aux_fusion_.mag_enabled()
                     ? Eigen::Quaterniond::Identity()
                     : mean_orientation,
                 false);
@@ -1259,11 +1330,27 @@ private:
             std::chrono::steady_clock::now() - initial_pose_wait_start_wall_).count();
         if (sensor_elapsed < kInitialPoseWaitSeconds &&
             wall_elapsed < kInitialPoseWaitSeconds)
-            return false;
+            return aux_fusion_.mag_enabled();
 
         finalize_initial_world_pose_locked(
             V3D::Zero(), Eigen::Quaterniond::Identity(), true);
         return true;
+    }
+
+    void publish_magnetic_world_transform(double acquisition_time)
+    {
+        if (!aux_fusion_.mag_enabled()) return;
+        const auto yaw = aux_fusion_.mag_enu_yaw();
+        if (!yaw) return;
+        std::lock_guard<std::mutex> lock(initial_pose_mutex_);
+        if (!initial_world_pose_ready_ || world_tf_available_) return;
+
+        const Eigen::Quaterniond rotation(Eigen::AngleAxisd(*yaw, V3D::UnitZ()));
+        world_from_local_.transform.rotation.z = rotation.z();
+        world_from_local_.transform.rotation.w = rotation.w();
+        world_from_local_.header.stamp = get_ros_time(acquisition_time);
+        static_tf_broadcaster_->sendTransform(world_from_local_);
+        world_tf_available_ = true;
     }
 
     void enqueue_sonar(sensor_msgs::msg::PointCloud2::UniquePtr message)
@@ -1369,10 +1456,10 @@ private:
         }
     }
 
-    void imu_cbk(const sensor_msgs::msg::Imu::UniquePtr msg_in)
+    void imu_cbk(sensor_msgs::msg::Imu::UniquePtr msg)
     {
-        const auto &a = msg_in->linear_acceleration;
-        const auto &w = msg_in->angular_velocity;
+        const auto &a = msg->linear_acceleration;
+        const auto &w = msg->angular_velocity;
         if (!uwfl2::imu_sample_uses_si_units(
                 V3D(a.x, a.y, a.z), V3D(w.x, w.y, w.z)))
         {
@@ -1383,9 +1470,8 @@ private:
             );
             return;
         }
-        note_initial_pose_input(get_time_sec(msg_in->header.stamp));
-        sensor_msgs::msg::Imu::SharedPtr msg(new sensor_msgs::msg::Imu(*msg_in));
-        input_buffers_.PushImu(msg);
+        note_initial_pose_input(get_time_sec(msg->header.stamp));
+        input_buffers_.PushImu(sensor_msgs::msg::Imu::ConstSharedPtr(std::move(msg)));
     }
 
     bool auxiliary_callbacks_ready(double target_time, double latest_imu_time)
@@ -1615,6 +1701,7 @@ private:
         this->declare_parameter<double>("imu.init_gravity_covariance", 0.00001);
         this->declare_parameter<double>("imu.orientation_covariance", 3.0461742e-6);
         this->declare_parameter<double>("imu.accel_attitude_covariance", 1.2184697e-3);
+        this->declare_parameter<bool>("imu.accel_attitude_use_raw_gravity", false);
         this->declare_parameter<double>("imu.accel_attitude_norm_gate", 2.0);
 
         this->declare_parameter<int>("mapping.max_iteration", 4);
@@ -1689,6 +1776,8 @@ private:
                                        imu_orientation_cov, 3.0461742e-6);
         this->get_parameter_or<double>("imu.accel_attitude_covariance",
                                        accel_attitude_cov, 1.2184697e-3);
+        this->get_parameter_or<bool>("imu.accel_attitude_use_raw_gravity",
+                                     accel_attitude_use_raw_gravity, false);
         this->get_parameter_or<double>("imu.accel_attitude_norm_gate",
                                        accel_attitude_norm_gate, 2.0);
 
@@ -1745,6 +1834,13 @@ private:
             initial_gravity_estimate = G_m_s2;
         }
         aux_fusion_.load_parameters(*this);
+        if (aux_fusion_.mag_enabled())
+        {
+            level_initial_frame_ = true;
+            p_imu->set_level_initial_frame(true);
+            // Heading and the world origin leave relative pressure depth invariant.
+            aux_fusion_.set_camera_init_pose_in_world(V3D::Zero(), M3D::Identity());
+        }
         auxiliary_fusion_enabled = aux_fusion_.dvl_enabled() ||
                                    aux_fusion_.pressure_enabled() ||
                                    aux_fusion_.mag_enabled();
@@ -1800,9 +1896,11 @@ private:
                                    init_b_pressure_cov);
 
         fill(epsi, epsi + state_ikfom::DOF, 0.001);
-        kf.init_dyn_share(get_f, df_dx, df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);
+        kf.init_dyn_share(mapping_process_model, mapping_process_jacobian,
+                          df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);
         odometry_prediction_kf_.init_dyn_share(
-            get_f, df_dx, df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);
+            mapping_process_model, mapping_process_jacobian, df_dw, h_share_model,
+            NUM_MAX_ITERATIONS, epsi);
 
     }
 
@@ -1905,6 +2003,29 @@ private:
         odometry_prediction_ready_ = true;
     }
 
+    void publish_local_odometry(const nav_msgs::msg::Odometry &odometry)
+    {
+        local_odometry_pub_->publish(odometry);
+        tf_broadcaster_->sendTransform(uwfl2::make_odometry_transform(odometry));
+
+        geometry_msgs::msg::TransformStamped world_from_local;
+        {
+            std::lock_guard<std::mutex> lock(initial_pose_mutex_);
+            if (!world_tf_available_ ||
+                (aux_fusion_.mag_enabled() &&
+                 get_time_sec(odometry.header.stamp) < get_time_sec(world_from_local_.header.stamp)))
+                return;
+            world_from_local = world_from_local_;
+        }
+        pubOdomAftMapped_->publish(uwfl2::in_world_frame(odometry, world_from_local));
+    }
+
+    void publish_corrected_odometry()
+    {
+        publish_local_odometry(uwfl2::make_odometry(
+            state_point, kf.get_P(), get_ros_time(lidar_end_time), geoQuat));
+    }
+
     void publish_predicted_odometry(
         const state_ikfom &state, const MainEkf::cov &covariance,
         double timestamp)
@@ -1918,8 +2039,7 @@ private:
         quaternion.w = orientation.w();
         const auto odometry = uwfl2::make_odometry(
             state, covariance, get_ros_time(timestamp), quaternion);
-        pubOdomAftMapped_->publish(odometry);
-        tf_broadcaster_->sendTransform(uwfl2::make_odometry_transform(odometry));
+        publish_local_odometry(odometry);
     }
 
     void publish_high_rate_odometry_prediction()
@@ -2124,7 +2244,7 @@ private:
     {
         if (!p_imu->IsInitialized())
         {
-            publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
+            publish_corrected_odometry();
         }
         else
         {
@@ -2137,7 +2257,7 @@ private:
             if (lidar_end_time >
                 last_odometry_prediction_published_time_ + 1e-6)
             {
-                publish_odometry(pubOdomAftMapped_, tf_broadcaster_);
+                publish_corrected_odometry();
                 last_odometry_prediction_published_time_ = lidar_end_time;
             }
             reset_high_rate_odometry_prediction_locked();
@@ -2240,7 +2360,7 @@ private:
         add("pressure_received", aux_fusion_.pressure_enabled() && available(aux.pressure_stamp, 2.0 * aux.pressure_timeout) ? "true" : "false");
         add("magnetometer_received", aux_fusion_.mag_enabled() && available(aux.magnetometer_stamp, 2.0 * aux.magnetometer_timeout) ? "true" : "false");
         add("magnetometer_enu_alignment_enabled",
-            aux_fusion_.mag_enu_alignment_enabled() ? "true" : "false");
+            aux_fusion_.mag_enabled() ? "true" : "false");
         add("magnetometer_enu_alignment_applied",
             aux_fusion_.mag_enu_alignment_applied() ? "true" : "false");
         add("magnetometer_declination_deg",
@@ -2280,6 +2400,9 @@ private:
         add("imu_observations", std::to_string(imu_observation_count_));
         add("aux_considered", std::to_string(aux_considered_count_));
         add("aux_applied", std::to_string(aux_applied_count_));
+        add("magnetometer_considered", std::to_string(mag_considered_count_));
+        add("magnetometer_applied", std::to_string(mag_applied_count_));
+        add("pressure_applied", std::to_string(pressure_applied_count_));
         add("aux_late_dropped", std::to_string(late_aux_count_));
         add("dvl_late_dropped", std::to_string(late_dvl_count_));
         add("pressure_late_dropped", std::to_string(late_pressure_count_));
@@ -2576,6 +2699,21 @@ private:
             std::vector<double> timestamps;
             for (const auto &event : events) timestamps.push_back(event.timestamp);
             const auto measurement_imu = p_imu->ImuSamplesForMeasurements(Measures.imu);
+            // Keep this gyro integral independent of the pose corrections
+            // driven by the tilt observation it will calibrate.
+            const V3D gyro_bias = p_imu->InitialGyroscopeBias();
+            const bool observe_accel_bias = accel_attitude_use_raw_gravity && aux_fusion_.dvl_enabled();
+            if (observe_accel_bias)
+            {
+                accel_bias_observer_.trim_imu(process_begin_time);
+                for (const auto &sample : measurement_imu)
+                {
+                    const auto &w = sample->angular_velocity;
+                    const auto &a = sample->linear_acceleration;
+                    accel_bias_observer_.add_imu(get_time_sec(sample->header.stamp),
+                        V3D(w.x, w.y, w.z) - gyro_bias, V3D(a.x, a.y, a.z));
+                }
+            }
             p_imu->Process(Measures, kf, feats_undistort, timestamps,
                 [&](std::size_t index, ImuProcess::Ekf &filter) {
                     const auto &event = events[index];
@@ -2593,8 +2731,12 @@ private:
                     if (event.attitude)
                     {
                         const auto &window = observations[event.index].samples;
-                        const bool orientation = apply_imu_orientation_update(window.back(), filter);
-                        const bool tilt = apply_accel_attitude_update(window, filter);
+                        const bool orientation = !aux_fusion_.mag_enabled() &&
+                            apply_imu_orientation_update(window.back(), filter, level_initial_frame_);
+                        const bool tilt = apply_accel_attitude_update(
+                            window, filter,
+                            level_initial_frame_,
+                            p_imu->AccelerationScale(), accel_bias_observer_.bias());
                         ++imu_observation_count_;
                         return orientation || tilt;
                     }
@@ -2602,8 +2744,24 @@ private:
                     const bool applied = aux_fusion_.apply_timed_measurement(measurement, measurement_imu, filter);
                     ++aux_considered_count_;
                     if (applied) ++aux_applied_count_;
+                    if (measurement.kind == AuxiliarySensorFusion::MeasurementKind::Magnetometer)
+                    {
+                        ++mag_considered_count_;
+                        if (applied) ++mag_applied_count_;
+                    }
+                    if (applied && measurement.kind == AuxiliarySensorFusion::MeasurementKind::Pressure)
+                        ++pressure_applied_count_;
                     if (applied && measurement.kind == AuxiliarySensorFusion::MeasurementKind::Dvl)
+                    {
                         last_dvl_applied_time_ = measurement.timestamp;
+                        if (observe_accel_bias)
+                        {
+                            const auto velocity = aux_fusion_.dvl_velocity_at_imu(
+                                *measurement.dvl, gyro_bias, measurement_imu);
+                            if (velocity)
+                                accel_bias_observer_.add_velocity(measurement.timestamp, *velocity);
+                        }
+                    }
                     return applied;
                 });
             processing_stage_.store(3, std::memory_order_relaxed);
@@ -2611,18 +2769,8 @@ private:
                 aux_fusion_.warn_timeouts(*this, Measures.lidar_end_time);
             input_buffers_.last_processed_time = Measures.lidar_end_time;
             update_state_outputs();
+            publish_magnetic_world_transform(Measures.lidar_end_time);
             processing_stage_.store(4, std::memory_order_relaxed);
-
-            if (aux_fusion_.mag_enu_alignment_enabled() &&
-                !aux_fusion_.mag_enu_alignment_applied())
-            {
-                RCLCPP_WARN_THROTTLE(
-                    this->get_logger(), *this->get_clock(), 5000,
-                    "Waiting for a valid calibrated magnetic sample before "
-                    "initializing the ENU map frame.");
-                processing_stage_.store(0, std::memory_order_relaxed);
-                return;
-            }
 
             if (imu_only_measure)
             {
@@ -3449,25 +3597,17 @@ private:
         corrected_state.rot = SO3(
             correction_rotation * corrected_state.rot.toRotationMatrix());
         corrected_state.vel = correction_rotation * corrected_state.vel;
-        // The live pose/map correction is a local world-frame transform.  Its
-        // rotation must also act on the nominal gravity direction; otherwise
-        // even a small loop-induced roll/pitch change appears to the process
-        // model as a sustained horizontal acceleration.
-        corrected_state.grav =
-            SO3(correction_rotation) * original_state.grav;
-        const V3D expected_gravity =
-            correction_rotation *
-            V3D(original_state.grav[0], original_state.grav[1],
-                original_state.grav[2]);
+        // A pose correction within a leveled world leaves physical Up fixed.
+        // An arbitrary local gauge still transports its estimated gravity.
+        const bool fixed_gravity = p_imu->HasFixedGravityDirection();
+        if (!fixed_gravity)
+            corrected_state.grav = SO3(correction_rotation) * original_state.grav;
         const bool protected_states_unchanged =
             corrected_state.offset_R_L_I.toRotationMatrix().isApprox(
                 original_state.offset_R_L_I.toRotationMatrix(), 0.0) &&
             corrected_state.offset_T_L_I.isApprox(original_state.offset_T_L_I, 0.0) &&
             corrected_state.bg.isApprox(original_state.bg, 0.0) &&
             corrected_state.ba.isApprox(original_state.ba, 0.0) &&
-            V3D(corrected_state.grav[0], corrected_state.grav[1],
-                corrected_state.grav[2])
-                .isApprox(expected_gravity, 1e-12) &&
             corrected_state.b_dvl.isApprox(original_state.b_dvl, 0.0) &&
             corrected_state.b_pressure.isApprox(original_state.b_pressure, 0.0);
         if (!protected_states_unchanged)
@@ -3487,9 +3627,10 @@ private:
             Eigen::Matrix<double, 2, 1>::Zero();
         corrected_state.S2_Nx_yy(corrected_gravity_chart, 21);
         original_state.S2_Mx(original_gravity_tangent, zero_gravity_delta, 21);
-        const Eigen::Matrix2d gravity_tangent_transport =
-            corrected_gravity_chart * correction_rotation *
-            original_gravity_tangent;
+        Eigen::Matrix2d gravity_tangent_transport = Eigen::Matrix2d::Identity();
+        if (!fixed_gravity)
+            gravity_tangent_transport = corrected_gravity_chart * correction_rotation *
+                                        original_gravity_tangent;
         const auto transported_covariance =
             uwfl2::loop_closure::transport_uwfl2_covariance(
                 kf.get_P(), correction_rotation,
@@ -4354,6 +4495,9 @@ private:
     std::size_t imu_observation_count_ = 0;
     std::size_t aux_considered_count_ = 0;
     std::size_t aux_applied_count_ = 0;
+    std::size_t mag_considered_count_ = 0;
+    std::size_t mag_applied_count_ = 0;
+    std::size_t pressure_applied_count_ = 0;
     std::size_t late_aux_count_ = 0;
     std::size_t late_dvl_count_ = 0;
     std::size_t late_pressure_count_ = 0;
@@ -4363,6 +4507,7 @@ private:
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
         pubCorrectedMap_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped_;
+    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr local_odometry_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr raw_graph_path_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr optimized_graph_path_pub_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
@@ -4389,6 +4534,9 @@ private:
         0.2617993877991494;  // 15 degrees
     std::mutex initial_pose_mutex_;
     bool initial_world_pose_ready_ = false;
+    bool world_tf_available_ = false;
+    bool level_initial_frame_ = false;
+    uwfl2::AccelerometerBiasObserver accel_bias_observer_;
     bool initial_pose_wait_started_ = false;
     std::chrono::steady_clock::time_point initial_pose_wait_start_wall_{};
     double initial_pose_first_sensor_time_ =
@@ -4422,6 +4570,7 @@ private:
     double latest_corrected_map_sensor_time_ = 0.0;
     uwfl2::CorrectedMapDisplayVoxels corrected_map_display_voxels_{0.15};
     MainEkf odometry_prediction_kf_;
+    geometry_msgs::msg::TransformStamped world_from_local_;
     Eigen::Matrix<double, process_noise_ikfom::DOF,
                   process_noise_ikfom::DOF> odometry_prediction_Q_ =
         process_noise_cov();

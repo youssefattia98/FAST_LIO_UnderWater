@@ -32,26 +32,6 @@ inline bool magnetic_field_uses_tesla(const Eigen::Vector3d &magnetic_field_t)
     return norm >= 1.0e-9 && norm <= 1.0e-2;
 }
 
-// Apply calibration in sensor coordinates before rotating the free magnetic
-// field vector into the FAST-LIO body frame.
-inline Eigen::Vector3d calibrate_magnetic_field(
-    const Eigen::Vector3d &raw,
-    const Eigen::Vector3d &hard_iron_offset,
-    const Eigen::Matrix3d &soft_iron_matrix,
-    const Eigen::Matrix3d &sensor_to_body)
-{
-    return sensor_to_body * soft_iron_matrix * (raw - hard_iron_offset);
-}
-
-inline Eigen::Matrix3d calibrated_magnetic_covariance(
-    double raw_isotropic_variance,
-    const Eigen::Matrix3d &soft_iron_matrix,
-    const Eigen::Matrix3d &sensor_to_body)
-{
-    const Eigen::Matrix3d calibration = sensor_to_body * soft_iron_matrix;
-    return raw_isotropic_variance * calibration * calibration.transpose();
-}
-
 // Sensor-to-body rotation: Rz(yaw) * Ry(pitch) * Rx(roll), FLU axes.
 inline Eigen::Matrix3d rotation_from_rpy_degrees(const std::vector<double> &rpy)
 {

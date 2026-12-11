@@ -1,4 +1,5 @@
 #include "IMU_Processing.hpp"
+#include "gravity_alignment.hpp"
 #include "sonar_registration_math.hpp"
 
 ImuProcess::ImuProcess()
@@ -139,6 +140,16 @@ void ImuProcess::set_gravity(const double gravity_m_s2)
   gravity_m_s2_ = gravity_m_s2;
 }
 
+void ImuProcess::set_level_initial_frame(bool enable)
+{
+  level_initial_frame_ = enable;
+}
+
+bool ImuProcess::HasFixedGravityDirection() const
+{
+  return level_initial_frame_;
+}
+
 bool ImuProcess::IsInitialized() const
 {
   return !imu_need_init_;
@@ -147,6 +158,11 @@ bool ImuProcess::IsInitialized() const
 double ImuProcess::InitializationTime() const
 {
   return initialization_end_time_;
+}
+
+V3D ImuProcess::InitialGyroscopeBias() const
+{
+  return use_initial_gyroscope_bias_ ? initial_gyroscope_bias_ : mean_gyr;
 }
 
 sensor_msgs::msg::Imu::ConstSharedPtr ImuProcess::InitializationSample() const
@@ -228,11 +244,17 @@ void ImuProcess::IMU_init(
   }
   state_ikfom init_state = kf_state.get_x();
   init_state.grav = S2(- mean_acc / mean_acc.norm() * gravity_m_s2_);
-  
-  //state_inout.rot = Eye3d; // Exp(mean_acc.cross(V3D(0, 0, -1 / scale_gravity)));
-  init_state.bg = use_initial_gyroscope_bias_
-                      ? initial_gyroscope_bias_
-                      : mean_gyr;
+  if (level_initial_frame_ && initialization_end_time_ >= 0.0)
+  {
+    // Initialize the map and its vertical observations in the same gauge
+    // before applying pressure, DVL, or the first sonar scan.
+    const Eigen::Quaterniond level = uwfl2::level_from_up(mean_acc);
+    init_state.rot = SO3(level.toRotationMatrix() * init_state.rot.toRotationMatrix());
+    init_state.grav = S2(0.0, 0.0, -gravity_m_s2_);
+    RCLCPP_INFO(rclcpp::get_logger("fastlio_mapping"),
+                "Initialized local Z-up from IMU gravity.");
+  }
+  init_state.bg = InitialGyroscopeBias();
   init_state.offset_T_L_I = Lidar_T_wrt_IMU;
   init_state.offset_R_L_I = Lidar_R_wrt_IMU;
   kf_state.change_x(init_state);
@@ -247,7 +269,8 @@ void ImuProcess::IMU_init(
   init_P(18,18) = init_cov_bias_acc[0];
   init_P(19,19) = init_cov_bias_acc[1];
   init_P(20,20) = init_cov_bias_acc[2];
-  init_P(21,21) = init_P(22,22) = init_cov_grav;
+  init_P(21,21) = init_P(22,22) =
+      HasFixedGravityDirection() ? std::max(1e-12, init_cov_grav) : init_cov_grav;
   init_P(23,23) = init_cov_b_dvl[0];
   init_P(24,24) = init_cov_b_dvl[1];
   init_P(25,25) = init_cov_b_dvl[2];

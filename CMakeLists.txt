@@ -1,8 +1,6 @@
 cmake_minimum_required(VERSION 3.8)
 project(fast_lio)
 
-list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
-
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
@@ -90,7 +88,30 @@ set(dependencies
 # Thirdparty libraries
 find_package(Eigen3 REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common io kdtree filters)
-find_package(GTSAM 4.2 REQUIRED MODULE)
+# Import the public library without loading distro-specific private targets.
+find_path(GTSAM_INCLUDE_DIR NAMES gtsam/config.h REQUIRED)
+find_library(GTSAM_LIBRARY NAMES gtsam REQUIRED)
+file(STRINGS "${GTSAM_INCLUDE_DIR}/gtsam/config.h" gtsam_version_lines
+  REGEX "^#define GTSAM_VERSION_(MAJOR|MINOR|PATCH) [0-9]+$")
+foreach(component MAJOR MINOR PATCH)
+  unset(gtsam_version_${component})
+  foreach(line IN LISTS gtsam_version_lines)
+    if(line MATCHES "^#define GTSAM_VERSION_${component} ([0-9]+)$")
+      set(gtsam_version_${component} "${CMAKE_MATCH_1}")
+    endif()
+  endforeach()
+  if(NOT DEFINED gtsam_version_${component})
+    message(FATAL_ERROR "Cannot read GTSAM ${component} version from gtsam/config.h")
+  endif()
+endforeach()
+set(gtsam_version "${gtsam_version_MAJOR}.${gtsam_version_MINOR}.${gtsam_version_PATCH}")
+if(gtsam_version VERSION_LESS "4.2")
+  message(FATAL_ERROR "GTSAM 4.2 or newer is required (found ${gtsam_version})")
+endif()
+add_library(gtsam UNKNOWN IMPORTED)
+set_target_properties(gtsam PROPERTIES IMPORTED_LOCATION "${GTSAM_LIBRARY}"
+  INTERFACE_INCLUDE_DIRECTORIES "${GTSAM_INCLUDE_DIR}")
+message(STATUS "GTSAM ${gtsam_version}: ${GTSAM_LIBRARY}")
 find_package(yaml-cpp REQUIRED)
 
 message(Eigen: ${EIGEN3_INCLUDE_DIR})
@@ -162,7 +183,8 @@ target_include_directories(uwfl2_loop_closure PUBLIC
 target_link_libraries(uwfl2_loop_closure PUBLIC Eigen3::Eigen gtsam yaml-cpp uwfl2_ikdtree ${PCL_LIBRARIES})
 
 add_executable(fastlio_mapping src/main.cpp src/laserMapping.cpp src/preprocess.cpp
-  src/auxiliary_sensor_fusion.cpp src/IMU_Processing.cpp src/mapping_input_buffers.cpp)
+  src/auxiliary_sensor_fusion.cpp src/IMU_Processing.cpp src/mapping_input_buffers.cpp
+  src/accelerometer_bias_observer.cpp)
 target_include_directories(fastlio_mapping PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>

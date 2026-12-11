@@ -176,23 +176,64 @@ inline bool reference_sample_is_inlier(const Eigen::Vector3d &sample_local,
     return std::acos(cosine) <= kAngleGateRad;
 }
 
-inline Eigen::VectorXd constrained_gain(const Eigen::MatrixXd &P,
-                                        const Eigen::RowVectorXd &H,
-                                        double innovation_variance,
-                                        const Eigen::Vector3d &heading_direction_body,
-                                        int attitude_index = 3)
+struct YawUpdate
 {
-    Eigen::VectorXd constrained = Eigen::VectorXd::Zero(P.rows());
-    if (P.rows() != P.cols() || H.size() != P.rows() ||
-        innovation_variance <= 0.0 || !std::isfinite(innovation_variance))
-    {
-        return constrained;
-    }
-    const Eigen::VectorXd unconstrained = P * H.transpose() / innovation_variance;
-    const Eigen::Vector3d g = heading_direction_body.normalized();
-    constrained.segment<3>(attitude_index) =
-        g * g.dot(unconstrained.segment<3>(attitude_index));
-    return constrained;
+    bool valid = false;
+    double measurement_variance = 0.0;
+    double gain = 0.0;
+};
+
+// Horizontal field and positive-down field use the same units as magnetic_body.
+// Return zero for a field that is inconsistent with the site's geomagnetic field.
+inline double field_variance_scale(const Eigen::Vector3d &magnetic_body,
+                                   const Eigen::Vector3d &up_body,
+                                   const Eigen::Vector2d &expected_horizontal_down)
+{
+    if (!magnetic_body.allFinite() || !up_body.allFinite() ||
+        !expected_horizontal_down.allFinite() || up_body.norm() <= 1e-12 ||
+        expected_horizontal_down.x() <= 0.0)
+        return 0.0;
+    const Eigen::Vector3d up = up_body.normalized();
+    const double down = -up.dot(magnetic_body);
+    const double horizontal = (magnetic_body + up * down).norm();
+    const double magnitude_error = std::abs(
+        std::hypot(horizontal, down) / expected_horizontal_down.norm() - 1.0);
+    const double dip_error = std::abs(
+        std::atan2(down, horizontal) -
+        std::atan2(expected_horizontal_down.y(), expected_horizontal_down.x()));
+    if (magnitude_error > 0.45 || dip_error > M_PI / 6.0)
+        return 0.0;
+    return 1.0 + std::pow(magnitude_error / 0.20, 2) +
+           std::pow(dip_error / (M_PI / 12.0), 2);
+}
+
+inline YawUpdate yaw_update(const Eigen::Matrix3d &attitude_covariance,
+                            const Eigen::RowVector3d &observation_jacobian,
+                            const Eigen::Vector3d &up_body,
+                            double measurement_variance)
+{
+    YawUpdate out;
+    if (!attitude_covariance.allFinite() || !observation_jacobian.allFinite() ||
+        !up_body.allFinite() || up_body.norm() <= 1e-12 ||
+        !std::isfinite(measurement_variance) || measurement_variance <= 0.0)
+        return out;
+
+    const Eigen::Vector3d up = up_body.normalized();
+    const Eigen::RowVector3d tilt_jacobian =
+        observation_jacobian - observation_jacobian.dot(up) * up.transpose();
+    // Constrain the observation and update to yaw. Carry uncertainty from
+    // tilt compensation as measurement noise. Projecting the full 3-D gain
+    // afterwards lets yaw/tilt cross-covariance reverse the correction.
+    const double yaw_variance = std::max(0.0, up.dot(attitude_covariance * up));
+    const double tilt_variance = std::max(
+        0.0, (tilt_jacobian * attitude_covariance * tilt_jacobian.transpose())(0, 0));
+    out.measurement_variance = measurement_variance + tilt_variance;
+    const double innovation_variance = yaw_variance + out.measurement_variance;
+    if (!std::isfinite(innovation_variance) || innovation_variance <= 0.0)
+        return out;
+    out.gain = yaw_variance / innovation_variance;
+    out.valid = true;
+    return out;
 }
 
 inline Eigen::MatrixXd joseph_covariance(const Eigen::MatrixXd &P,

@@ -61,8 +61,11 @@ class ImuProcess
   // Initial covariance of the DVL and pressure bias states.
   void set_initial_aux_cov(const V3D &b_dvl, double b_pressure);
   void set_gravity(const double gravity_m_s2);
+  void set_level_initial_frame(bool enable);
+  bool HasFixedGravityDirection() const;
   bool IsInitialized() const;
   double InitializationTime() const;
+  V3D InitialGyroscopeBias() const;
   sensor_msgs::msg::Imu::ConstSharedPtr InitializationSample() const;
   std::deque<sensor_msgs::msg::Imu::ConstSharedPtr> ImuSamplesForMeasurements(
       const std::deque<sensor_msgs::msg::Imu::ConstSharedPtr> &samples) const;
@@ -133,6 +136,7 @@ class ImuProcess
   V3D mean_gyr;
   V3D initial_gyroscope_bias_ = V3D::Zero();
   bool use_initial_gyroscope_bias_ = false;
+  bool level_initial_frame_ = false;
   V3D angvel_last;
   V3D acc_s_last;
   double gravity_m_s2_;

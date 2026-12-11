@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -79,6 +80,10 @@ public:
         const std::deque<sensor_msgs::msg::Imu::ConstSharedPtr> &imu_msgs,
         Ekf &kf);
 
+    std::optional<V3D> dvl_velocity_at_imu(
+        const DvlMsg &message, const V3D &gyro_bias,
+        const std::deque<sensor_msgs::msg::Imu::ConstSharedPtr> &imu_msgs) const;
+
     LateMeasurementCounts take_late_measurement_counts();
 
     void warn_timeouts(rclcpp::Node &node, double end_time) const;
@@ -107,8 +112,8 @@ public:
     bool dvl_enabled() const;
     bool pressure_enabled() const;
     bool mag_enabled() const;
-    bool mag_enu_alignment_enabled() const;
     bool mag_enu_alignment_applied() const;
+    std::optional<double> mag_enu_yaw() const;
     double mag_declination_deg() const;
     double dvl_b_init_cov() const;
     double pressure_b_init_cov() const;
@@ -220,33 +225,16 @@ private:
 
     void mag_callback(const MagMsg::ConstSharedPtr msg);
 
-    // Apply sensor-frame hard/soft-iron calibration, then rotate the free
-    // magnetic-field vector into the FAST-LIO body frame.
+    // Rotate the reported magnetic field into the FAST-LIO body frame.
     V3D magnetic_field_body(const MagMsg &msg) const;
-
-    M3D magnetic_field_covariance() const;
-
-    void reset_mag_reference_locked();
-
-    bool mag_reference_is_ready() const;
-
-    bool collect_mag_reference_sample(const state_ikfom &state,
-                                      const V3D &magnetic_body);
-
-    void accumulate_corrected_mag_reference_sample(
-        const state_ikfom &updated_state,
-        const V3D &magnetic_body);
 
     std::vector<MagMsg::ConstSharedPtr> take_mag_measurements(double begin_time, double end_time);
 
     bool apply_mag_update(const MagMsg &msg, Ekf &kf);
 
-    bool align_filter_to_enu(const V3D &magnetic_body, Ekf &kf);
-
     bool dvl_enable_ = false;
     bool pressure_enable_ = false;
     bool mag_enable_ = false;
-    bool mag_fuse_heading_ = true;
     std::string dvl_topic_ = "/auv/dvl";
     std::string pressure_topic_ = "/auv/pressure/scaled2";
     std::string mag_topic_ = "/auv/imu/magnetic_field";
@@ -272,24 +260,17 @@ private:
     double last_pressure_raw_ = 0.0;
     bool last_pressure_raw_valid_ = false;
     double mag_cov_ = 1.849e-11;
-    V3D mag_hard_iron_ = V3D::Zero();
-    M3D mag_soft_iron_ = M3D::Identity();
+    Eigen::Vector2d mag_expected_field_ = Eigen::Vector2d::Zero();
     M3D mag_sensor_to_body_ = M3D::Identity();
-    bool mag_enu_alignment_enable_ = false;
-    bool mag_enu_alignment_applied_ = false;
+    std::optional<double> mag_enu_yaw_;
     double mag_declination_deg_ = 0.0;
+    double mag_last_enu_sample_time_ = -1.0;
+    double mag_enu_field_norm_ = 0.0;
+    V3D mag_enu_startup_sum_ = V3D::Zero();
+    int mag_enu_startup_count_ = 0;
     static constexpr int kMagReferenceSamples = 20;
-    V3D mag_reference_sum_local_ = V3D::Zero();
-    std::vector<V3D> mag_reference_samples_local_;
-    int mag_reference_sample_count_ = 0;
-    bool mag_reference_ready_ = false;
     V3D last_mag_raw_ = V3D::Zero();
     bool last_mag_raw_valid_ = false;
-    // Fixed when reference collection starts; magnetometer updates rotate only about this axis.
-    V3D mag_vertical_local_ = V3D::UnitZ();
-    V3D mag_reference_local_ = V3D::Zero();
-    V3D mag_horizontal_reference_local_ = V3D::Zero();
-    double mag_reference_heading_variance_ = 0.0;
     V3D dvl_T_ = V3D::Zero();
     M3D dvl_R_ = M3D::Identity();
     // Pressure origin in body coordinates and pressure-frame-to-body rotation.
