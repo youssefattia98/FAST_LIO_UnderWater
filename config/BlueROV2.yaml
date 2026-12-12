@@ -32,10 +32,10 @@
       enable: true
       topic: /auv/dvl
       frequency: 5.2 # Hz used by the scheduler, giving about 0.38 s of hold time
-      # translation: [-0.0785, -0.14, -0.11538] # m
-      # rotation: [0.0, 0.0, 0.0] # RPY degrees
-      translation: [-0.079, -0.09691, -0.25938] # m
+      translation: [-0.0785, -0.14, -0.11538] # m
       rotation: [0.0, 0.0, 0.0] # RPY degrees
+      # translation: [-0.079, -0.09691, -0.25938] # m
+      # rotation: [0.0, 0.0, 0.0] # RPY degrees
       covariance: 0.01
       init_covariance: 1.0e-09
     pressure:
@@ -50,6 +50,7 @@
       enable: true
       topic: /auv/imu/magnetic_field
       frequency: 150.0
+      hard_iron_offset: [0.0, 0.0, 0.0] # T
       declination_deg: 3.77
       expected_field_horizontal_down_t: [2.342e-5, 4.1299999999999994e-5] # [horizontal, down] in tesla
       covariance: 4.0e-12 # T^2, paired with the gyro covariance above

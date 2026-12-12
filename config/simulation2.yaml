@@ -43,6 +43,7 @@
       enable: true
       topic: /auv/imu/magnetic_field
       frequency: 200.0
+      hard_iron_offset: [0.0, 0.0, 0.0] # T
       covariance: 2.2517662483441828e-13 # T^2
     mapping:
       max_iteration: 16

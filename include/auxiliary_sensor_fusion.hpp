@@ -261,6 +261,7 @@ private:
     bool last_pressure_raw_valid_ = false;
     double mag_cov_ = 1.849e-11;
     Eigen::Vector2d mag_expected_field_ = Eigen::Vector2d::Zero();
+    V3D mag_hard_iron_ = V3D::Zero();
     M3D mag_sensor_to_body_ = M3D::Identity();
     std::optional<double> mag_enu_yaw_;
     double mag_declination_deg_ = 0.0;

@@ -25,6 +25,8 @@ void AuxiliarySensorFusion::declare_parameters(rclcpp::Node &node)
     node.declare_parameter<std::string>("magnetometer.topic", "/auv/imu/magnetic_field");
     node.declare_parameter<std::vector<double>>(
         "magnetometer.rotation", {0.0, 0.0, 0.0});
+    node.declare_parameter<std::vector<double>>(
+        "magnetometer.hard_iron_offset", {0.0, 0.0, 0.0});
     node.declare_parameter<double>("magnetometer.covariance", 1.849e-11);
     node.declare_parameter<std::vector<double>>(
         "magnetometer.expected_field_horizontal_down_t", std::vector<double>{});
@@ -89,6 +91,11 @@ void AuxiliarySensorFusion::load_parameters(rclcpp::Node &node)
     node.get_parameter_or<std::string>("magnetometer.topic", mag_topic_, "/auv/imu/magnetic_field");
     node.get_parameter_or<double>("magnetometer.covariance", mag_cov_, 1.849e-11);
     const auto expected = node.get_parameter("magnetometer.expected_field_horizontal_down_t").as_double_array();
+    const auto hard_iron = node.get_parameter("magnetometer.hard_iron_offset").as_double_array();
+    if (hard_iron.size() != 3 ||
+        !std::all_of(hard_iron.begin(), hard_iron.end(), [](double value) { return std::isfinite(value); }))
+        throw std::invalid_argument("magnetometer.hard_iron_offset needs three finite components in tesla");
+    mag_hard_iron_ = Eigen::Map<const V3D>(hard_iron.data());
     if (!expected.empty())
     {
         if (expected.size() != 2 || !std::isfinite(expected[0]) ||
@@ -942,7 +949,7 @@ V3D AuxiliarySensorFusion::magnetic_field_body(const MagMsg &msg) const
     const V3D raw(msg.magnetic_field.x,
                   msg.magnetic_field.y,
                   msg.magnetic_field.z);
-    return mag_sensor_to_body_ * raw;
+    return mag_sensor_to_body_ * (raw - mag_hard_iron_);
 }
 
 std::vector<AuxiliarySensorFusion::MagMsg::ConstSharedPtr> AuxiliarySensorFusion::take_mag_measurements(double begin_time, double end_time)
@@ -980,8 +987,9 @@ bool AuxiliarySensorFusion::apply_mag_update(const MagMsg &msg, Ekf &kf)
     double enu_yaw = 0.0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Limit resampled streams to about the hardware compass rate.
-        if (timestamp - mag_last_enu_sample_time_ < 0.09)
+        // A ROS publisher can interpolate one hardware update into many samples.
+        // Use the configured independent-sample period and cap high-rate streams.
+        if (timestamp - mag_last_enu_sample_time_ < std::max(0.09, mag_timeout_))
             return false;
         mag_last_enu_sample_time_ = timestamp;
         if (!local.allFinite() ||

@@ -49,6 +49,7 @@
       topic: /auv/imu/magnetic_field
       frequency: 150.0
       # ArduPilot owns compass rotation and hard/soft-iron calibration.
+      hard_iron_offset: [0.0, 0.0, 0.0] # T
       covariance: 8.0e-12 # T^2
     mapping:
       max_iteration: 4
