@@ -66,6 +66,11 @@
       corrected_map_topic: /uwfl2/corrected_map
       corrected_map_point_size: 0.01
       corrected_map_voxel_size: 0.001
+      recent_cloud_enable: true
+      recent_cloud_topic: /uwfl2/recent_cloud
+      recent_cloud_window_seconds: 5.0
+      recent_cloud_voxel_size: 0.03
+      recent_cloud_publish_rate: 5.0
     loop_closure:
       enable: false
       profile: balanced

@@ -926,6 +926,13 @@ public:
                     corrected_map_topic_,
                     rclcpp::QoS(256).transient_local().reliable());
         }
+        if (recent_cloud_publish_enabled_)
+        {
+            recent_cloud_pub_ =
+                this->create_publisher<sensor_msgs::msg::PointCloud2>(
+                    recent_cloud_topic_,
+                    rclcpp::QoS(1).reliable().durability_volatile());
+        }
         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
         local_odometry_pub_ = this->create_publisher<nav_msgs::msg::Odometry>("/OdometryLocal", 20);
         navigation_health_pub_ = this->create_publisher<diagnostic_msgs::msg::DiagnosticArray>(
@@ -957,6 +964,14 @@ public:
             corrected_map_timer_ = this->create_wall_timer(
                 std::chrono::milliseconds(20),
                 std::bind(&LaserMappingNode::maybe_publish_corrected_map, this),
+                backend_callback_group_);
+        }
+        if (recent_cloud_pub_)
+        {
+            const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::duration<double>(1.0 / recent_cloud_publish_rate_hz_));
+            recent_cloud_timer_ = this->create_wall_timer(
+                period, std::bind(&LaserMappingNode::publish_recent_cloud, this),
                 backend_callback_group_);
         }
         const auto prediction_timer_period =
@@ -1676,6 +1691,12 @@ private:
                                         "/uwfl2/corrected_map");
         this->declare_parameter<double>("publish.corrected_map_point_size", 0.03);
         this->declare_parameter<double>("publish.corrected_map_voxel_size", 0.15);
+        this->declare_parameter<bool>("publish.recent_cloud_enable", true);
+        this->declare_parameter<string>("publish.recent_cloud_topic",
+                                        "/uwfl2/recent_cloud");
+        this->declare_parameter<double>("publish.recent_cloud_window_seconds", 5.0);
+        this->declare_parameter<double>("publish.recent_cloud_voxel_size", 0.03);
+        this->declare_parameter<double>("publish.recent_cloud_publish_rate", 5.0);
         this->declare_parameter<string>("sonar.topic", "/points_raw");
         this->declare_parameter<double>("sonar.frequency", 4.0);
         this->declare_parameter<vector<double>>("sonar.translation", {0.0, 0.0, 0.0});
@@ -1726,6 +1747,16 @@ private:
                                        corrected_map_point_size_, 0.03);
         this->get_parameter_or<double>("publish.corrected_map_voxel_size",
                                        corrected_map_voxel_size_, 0.15);
+        this->get_parameter_or<bool>("publish.recent_cloud_enable",
+                                     recent_cloud_publish_enabled_, true);
+        this->get_parameter_or<string>("publish.recent_cloud_topic",
+                                       recent_cloud_topic_, "/uwfl2/recent_cloud");
+        this->get_parameter_or<double>("publish.recent_cloud_window_seconds",
+                                       recent_cloud_window_seconds_, 5.0);
+        this->get_parameter_or<double>("publish.recent_cloud_voxel_size",
+                                       recent_cloud_voxel_size_, 0.03);
+        this->get_parameter_or<double>("publish.recent_cloud_publish_rate",
+                                       recent_cloud_publish_rate_hz_, 5.0);
         this->get_parameter_or<string>("sonar.topic", lid_topic, "/points_raw");
         this->get_parameter_or<double>("sonar.frequency", sonar_frequency_hz, 4.0);
         this->get_parameter_or<vector<double>>("sonar.translation", extrinT,
@@ -1818,6 +1849,30 @@ private:
         }
         corrected_map_display_voxels_ =
             uwfl2::CorrectedMapDisplayVoxels(corrected_map_voxel_size_);
+        if (!std::isfinite(recent_cloud_window_seconds_) ||
+            recent_cloud_window_seconds_ <= 0.0)
+        {
+            RCLCPP_WARN(this->get_logger(),
+                        "publish.recent_cloud_window_seconds must be positive. "
+                        "Using 5 seconds.");
+            recent_cloud_window_seconds_ = 5.0;
+        }
+        if (!std::isfinite(recent_cloud_voxel_size_) ||
+            recent_cloud_voxel_size_ < 0.0)
+        {
+            RCLCPP_WARN(this->get_logger(),
+                        "publish.recent_cloud_voxel_size must be non-negative. "
+                        "Using 0.03 m.");
+            recent_cloud_voxel_size_ = 0.03;
+        }
+        if (!std::isfinite(recent_cloud_publish_rate_hz_) ||
+            recent_cloud_publish_rate_hz_ <= 0.0)
+        {
+            RCLCPP_WARN(this->get_logger(),
+                        "publish.recent_cloud_publish_rate must be positive. "
+                        "Using 5 Hz.");
+            recent_cloud_publish_rate_hz_ = 5.0;
+        }
         lidar_timeout = uwfl2::timeout_from_frequency(sonar_frequency_hz, 4.0);
         if (imu_rate_hz <= 0.0)
         {
@@ -3247,6 +3302,145 @@ private:
         corrected_map_queue_.push_back(scan);
     }
 
+    void enqueue_recent_cloud_scan(const MappingScan &scan)
+    {
+        if (!recent_cloud_publish_enabled_ || !scan.points_world ||
+            !std::isfinite(scan.timestamp))
+        {
+            return;
+        }
+
+        std::lock_guard<std::mutex> lock(recent_cloud_mutex_);
+        // A rosbag restart or seek can move sensor time backwards. Never mix
+        // points from two different passes through the bag.
+        if (!recent_cloud_scans_.empty() &&
+            scan.timestamp < recent_cloud_scans_.back().timestamp)
+        {
+            recent_cloud_scans_.clear();
+        }
+        recent_cloud_scans_.push_back(scan);
+        const double oldest_allowed =
+            scan.timestamp - recent_cloud_window_seconds_;
+        while (!recent_cloud_scans_.empty() &&
+               recent_cloud_scans_.front().timestamp < oldest_allowed)
+        {
+            recent_cloud_scans_.pop_front();
+        }
+    }
+
+    void publish_recent_cloud()
+    {
+        if (!recent_cloud_pub_ ||
+            (recent_cloud_pub_->get_subscription_count() == 0 &&
+             recent_cloud_pub_->get_intra_process_subscription_count() == 0))
+        {
+            return;
+        }
+
+        geometry_msgs::msg::TransformStamped world_from_local;
+        {
+            std::lock_guard<std::mutex> lock(initial_pose_mutex_);
+            if (!world_tf_available_)
+            {
+                return;
+            }
+            world_from_local = world_from_local_;
+        }
+        const auto &rotation_message = world_from_local.transform.rotation;
+        Eigen::Quaterniond world_rotation(
+            rotation_message.w, rotation_message.x,
+            rotation_message.y, rotation_message.z);
+        if (world_rotation.norm() <= 0.0 || !world_rotation.coeffs().allFinite())
+        {
+            return;
+        }
+        world_rotation.normalize();
+        const auto &translation_message = world_from_local.transform.translation;
+        const V3D world_translation(
+            translation_message.x, translation_message.y,
+            translation_message.z);
+
+        MappingScanQueue scans;
+        double newest_timestamp = 0.0;
+        {
+            std::lock_guard<std::mutex> lock(recent_cloud_mutex_);
+            if (recent_cloud_scans_.empty())
+            {
+                return;
+            }
+            newest_timestamp = recent_cloud_scans_.back().timestamp;
+            const double oldest_allowed =
+                newest_timestamp - recent_cloud_window_seconds_;
+            while (!recent_cloud_scans_.empty() &&
+                   recent_cloud_scans_.front().timestamp < oldest_allowed)
+            {
+                recent_cloud_scans_.pop_front();
+            }
+            scans = recent_cloud_scans_;
+        }
+
+        PointCloudXYZI combined;
+        std::size_t point_count = 0U;
+        for (const MappingScan &scan : scans)
+        {
+            if (scan.points_world)
+            {
+                point_count += scan.points_world->size();
+            }
+        }
+        combined.reserve(point_count);
+        for (const MappingScan &scan : scans)
+        {
+            if (!scan.points_world)
+            {
+                continue;
+            }
+            for (const auto &source : *scan.points_world)
+            {
+                const V3D point_world =
+                    world_rotation * V3D(source.x, source.y, source.z) +
+                    world_translation;
+                if (!point_world.allFinite())
+                {
+                    continue;
+                }
+                PointType point;
+                point.x = static_cast<float>(point_world.x());
+                point.y = static_cast<float>(point_world.y());
+                point.z = static_cast<float>(point_world.z());
+                point.intensity = source.intensity;
+                point.normal_x = point.normal_y = point.normal_z = 0.0F;
+                point.curvature = 0.0F;
+                combined.push_back(point);
+            }
+        }
+        combined.width = static_cast<std::uint32_t>(combined.size());
+        combined.height = 1;
+        combined.is_dense = false;
+
+        PointCloudXYZI output;
+        if (recent_cloud_voxel_size_ > 0.0 && !combined.empty())
+        {
+            pcl::VoxelGrid<PointType> filter;
+            const float leaf = static_cast<float>(recent_cloud_voxel_size_);
+            filter.setLeafSize(leaf, leaf, leaf);
+            filter.setInputCloud(combined.makeShared());
+            filter.filter(output);
+        }
+        else
+        {
+            output = std::move(combined);
+        }
+
+        sensor_msgs::msg::PointCloud2 message;
+        pcl::toROSMsg(output, message);
+        message.header.frame_id = world_from_local.header.frame_id;
+        message.header.stamp = rclcpp::Time(
+            static_cast<std::int64_t>(std::llround(newest_timestamp * 1e9)),
+            RCL_ROS_TIME);
+        recent_cloud_pub_->publish(message);
+    }
+
     void append_mapping_scan_display_points(
         const MappingScan &scan, PointCloudXYZI &display_cloud)
     {
@@ -3372,6 +3566,7 @@ private:
             // a growing vector repeatedly copied the full mission map.
             pending_mapping_scans_.push_back(scan);
         }
+        enqueue_recent_cloud_scan(scan);
         enqueue_mapping_scan_for_visualization(scan);
     }
 
@@ -3861,6 +4056,14 @@ private:
             // Unregistered display geometry is not graph-corrected history.
             // Clear it after the atomic transaction, never reinterpret its anchors.
             provisional_map_reset_requested_ = true;
+            // Recent scans are expressed in the old camera_init solution. A
+            // pose-graph correction can be non-rigid across their keyframes,
+            // so clearing is safer than publishing mixed coordinate solutions.
+            // New registered scans immediately refill the configured window.
+            {
+                std::lock_guard<std::mutex> lock(recent_cloud_mutex_);
+                recent_cloud_scans_.clear();
+            }
             const auto &loop_evaluation = committed.candidate.evaluation;
             RCLCPP_INFO(
                 this->get_logger(),
@@ -4506,6 +4709,8 @@ private:
     std::unique_ptr<uwfl2::loop_closure::LoopClosureManager> loop_closure_;
     rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr
         pubCorrectedMap_;
+    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr
+        recent_cloud_pub_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped_;
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr local_odometry_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr raw_graph_path_pub_;
@@ -4549,6 +4754,7 @@ private:
     std::vector<std::array<double, 7>> initial_pose_samples_;
     rclcpp::TimerBase::SharedPtr timer_;
     rclcpp::TimerBase::SharedPtr corrected_map_timer_;
+    rclcpp::TimerBase::SharedPtr recent_cloud_timer_;
     rclcpp::TimerBase::SharedPtr prediction_timer_;
     rclcpp::CallbackGroup::SharedPtr backend_callback_group_;
     std::unique_ptr<rclcpp::executors::SingleThreadedExecutor>
@@ -4560,6 +4766,11 @@ private:
     std::string corrected_map_topic_ = "/uwfl2/corrected_map";
     double corrected_map_point_size_ = 0.03;
     double corrected_map_voxel_size_ = 0.15;
+    bool recent_cloud_publish_enabled_ = true;
+    std::string recent_cloud_topic_ = "/uwfl2/recent_cloud";
+    double recent_cloud_window_seconds_ = 5.0;
+    double recent_cloud_voxel_size_ = 0.03;
+    double recent_cloud_publish_rate_hz_ = 5.0;
     std::string sonar_frame_id_;
     bool empty_sonar_frame_warned_ = false;
     std::atomic<bool> corrected_map_publish_requested_{false};
@@ -4567,6 +4778,8 @@ private:
     std::int32_t next_corrected_map_marker_id_ = 1;
     std::mutex corrected_map_queue_mutex_;
     MappingScanQueue corrected_map_queue_;
+    std::mutex recent_cloud_mutex_;
+    MappingScanQueue recent_cloud_scans_;
     double latest_corrected_map_sensor_time_ = 0.0;
     uwfl2::CorrectedMapDisplayVoxels corrected_map_display_voxels_{0.15};
     MainEkf odometry_prediction_kf_;
